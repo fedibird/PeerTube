@@ -1,4 +1,4 @@
-import { pick, timeoutPromise } from '@peertube/peertube-core-utils'
+import { pick } from '@peertube/peertube-core-utils'
 import {
   ActivitypubFollowPayload,
   ActivitypubHttpBroadcastPayload,
@@ -6,6 +6,8 @@ import {
   ActivitypubHttpUnicastPayload,
   ActorKeysPayload,
   AfterVideoChannelImportPayload,
+  BuildAutomaticTagsPayload,
+  BuildObjectAutomaticTagsPayload,
   CreateUserExportPayload,
   EmailPayload,
   FederateVideoPayload,
@@ -16,10 +18,14 @@ import {
   ManageVideoTorrentPayload,
   MoveStoragePayload,
   NotifyPayload,
+  ProcessRole,
   RefreshPayload,
+  RegeneratePlaylistThumbnailsPayload,
   TranscodingJobBuilderPayload,
   VideoChannelImportPayload,
+  VideoDuplicatePayload,
   VideoFileImportPayload,
+  VideoFilesLifecyclePayload,
   VideoImportPayload,
   VideoLiveEndingPayload,
   VideoRedundancyPayload,
@@ -27,8 +33,9 @@ import {
   VideoTranscodingPayload,
   VideoTranscriptionPayload
 } from '@peertube/peertube-models'
-import { jobStates } from '@server/helpers/custom-validators/jobs.js'
+import { allJobStates } from '@server/helpers/custom-validators/jobs.js'
 import { CONFIG, registerConfigChangedHandler } from '@server/initializers/config.js'
+import { getProcessRole, isSecondaryProcess, PROCESS_ROLES } from '@server/initializers/process-role.js'
 import { processVideoRedundancy } from '@server/lib/job-queue/handlers/video-redundancy.js'
 import {
   FlowJob,
@@ -42,10 +49,19 @@ import {
   Worker,
   WorkerOptions
 } from 'bullmq'
-import { logger } from '../../helpers/logger.js'
-import { JOB_ATTEMPTS, JOB_CONCURRENCY, JOB_REMOVAL_OPTIONS, JOB_TTL, REPEAT_JOBS, WEBSERVER } from '../../initializers/constants.js'
+import { RedisOptions } from 'ioredis'
+import { createLogger } from '../../helpers/logger.js'
+import {
+  JOB_ATTEMPTS,
+  JOB_CONCURRENCY,
+  JOB_REMOVAL_OPTIONS,
+  JOB_STALLED_DETECTION,
+  JOB_TTL,
+  REPEAT_JOBS,
+  WEBSERVER
+} from '../../initializers/constants.js'
 import { Hooks } from '../plugins/hooks.js'
-import { Redis } from '../redis.js'
+import { currentProcessId, Redis, RedisChannels } from '../redis/index.js'
 import { processActivityPubCleaner } from './handlers/activitypub-cleaner.js'
 import { processActivityPubFollow } from './handlers/activitypub-follow.js'
 import {
@@ -57,6 +73,9 @@ import { processActivityPubHttpUnicast } from './handlers/activitypub-http-unica
 import { refreshAPObject } from './handlers/activitypub-refresher.js'
 import { processActorKeys } from './handlers/actor-keys.js'
 import { processAfterVideoChannelImport } from './handlers/after-video-channel-import.js'
+import { processBuildAutomaticTags } from './handlers/build-automatic-tags.js'
+import { processRegeneratePlaylistThumbnails } from './handlers/regenerate-playlist-thumbnails.js'
+import { processBuildObjectAutomaticTags } from './handlers/build-object-automatic-tags.js'
 import { processCreateUserExport } from './handlers/create-user-export.js'
 import { processEmail } from './handlers/email.js'
 import { processFederateVideo } from './handlers/federate-video.js'
@@ -68,15 +87,21 @@ import { onMoveToObjectStorageFailure, processMoveToObjectStorage } from './hand
 import { processNotify } from './handlers/notify.js'
 import { processTranscodingJobBuilder } from './handlers/transcoding-job-builder.js'
 import { processVideoChannelImport } from './handlers/video-channel-import.js'
+import { processVideoDuplicate } from './handlers/video-duplicate.js'
 import { processVideoFileImport } from './handlers/video-file-import.js'
+import { processVideoFilesLifecycle } from './handlers/video-files-lifecycle.js'
 import { processVideoImport } from './handlers/video-import.js'
 import { processVideoLiveEnding } from './handlers/video-live-ending.js'
+import { processVideosStats } from './handlers/video-stats.js'
 import { processVideoStudioEdition } from './handlers/video-studio-edition.js'
 import { processVideoTranscoding } from './handlers/video-transcoding.js'
 import { processVideoTranscription } from './handlers/video-transcription.js'
-import { processVideosStats } from './handlers/video-stats.js'
+
+const logger = createLogger('job-queue')
 
 export type CreateJobTypeAndPayload =
+  | { type: 'build-automatic-tags', payload: BuildAutomaticTagsPayload }
+  | { type: 'build-object-automatic-tags', payload: BuildObjectAutomaticTagsPayload }
   | { type: 'activitypub-http-broadcast', payload: ActivitypubHttpBroadcastPayload }
   | { type: 'activitypub-http-broadcast-parallel', payload: ActivitypubHttpBroadcastPayload }
   | { type: 'activitypub-http-unicast', payload: ActivitypubHttpUnicastPayload }
@@ -84,6 +109,7 @@ export type CreateJobTypeAndPayload =
   | { type: 'activitypub-cleaner', payload: {} }
   | { type: 'activitypub-follow', payload: ActivitypubFollowPayload }
   | { type: 'video-file-import', payload: VideoFileImportPayload }
+  | { type: 'video-files-lifecycle', payload: VideoFilesLifecyclePayload }
   | { type: 'video-transcoding', payload: VideoTranscodingPayload }
   | { type: 'email', payload: EmailPayload }
   | { type: 'transcoding-job-builder', payload: TranscodingJobBuilderPayload }
@@ -94,12 +120,14 @@ export type CreateJobTypeAndPayload =
   | { type: 'actor-keys', payload: ActorKeysPayload }
   | { type: 'video-redundancy', payload: VideoRedundancyPayload }
   | { type: 'video-studio-edition', payload: VideoStudioEditionPayload }
+  | { type: 'video-duplicate', payload: VideoDuplicatePayload }
   | { type: 'manage-video-torrent', payload: ManageVideoTorrentPayload }
   | { type: 'move-to-object-storage', payload: MoveStoragePayload }
   | { type: 'move-to-file-system', payload: MoveStoragePayload }
   | { type: 'video-channel-import', payload: VideoChannelImportPayload }
   | { type: 'after-video-channel-import', payload: AfterVideoChannelImportPayload }
   | { type: 'notify', payload: NotifyPayload }
+  | { type: 'regenerate-playlist-thumbnails', payload: RegeneratePlaylistThumbnailsPayload }
   | { type: 'federate-video', payload: FederateVideoPayload }
   | { type: 'create-user-export', payload: CreateUserExportPayload }
   | { type: 'generate-video-storyboard', payload: GenerateStoryboardPayload }
@@ -111,9 +139,16 @@ export type CreateJobOptions = {
   priority?: number
   failParentOnFailure?: boolean
   deduplicationId?: string
+
+  // Instead of dropping the job added while another one with the same deduplication id is active,
+  // store it and automatically create it when the active job has finished
+  // It guarantees we don't miss a change that occurred during the processing of the active job
+  deduplicationKeepLastIfActive?: boolean
 }
 
-const handlers: { [id in JobType]: (job: Job) => Promise<any> } = {
+const handlers: { [id in JobType]: (job: Job, signal?: AbortSignal) => Promise<any> } = {
+  'build-automatic-tags': processBuildAutomaticTags,
+  'build-object-automatic-tags': processBuildObjectAutomaticTags,
   'activitypub-cleaner': processActivityPubCleaner,
   'activitypub-follow': processActivityPubFollow,
   'activitypub-http-broadcast-parallel': processActivityPubParallelHttpBroadcast,
@@ -130,12 +165,15 @@ const handlers: { [id in JobType]: (job: Job) => Promise<any> } = {
   'move-to-object-storage': processMoveToObjectStorage,
   'move-to-file-system': processMoveToFileSystem,
   'notify': processNotify,
+  'regenerate-playlist-thumbnails': processRegeneratePlaylistThumbnails,
   'video-channel-import': processVideoChannelImport,
   'video-file-import': processVideoFileImport,
+  'video-files-lifecycle': processVideoFilesLifecycle,
   'video-import': processVideoImport,
   'video-live-ending': processVideoLiveEnding,
   'video-redundancy': processVideoRedundancy,
   'video-studio-edition': processVideoStudioEdition,
+  'video-duplicate': processVideoDuplicate,
   'video-transcoding': processVideoTranscoding,
   'videos-stats': processVideosStats,
   'generate-video-storyboard': processGenerateStoryboard,
@@ -150,6 +188,8 @@ const errorHandlers: { [id in JobType]?: (job: Job, err: any) => Promise<any> } 
 }
 
 const jobTypes: JobType[] = [
+  'build-automatic-tags',
+  'build-object-automatic-tags',
   'activitypub-cleaner',
   'activitypub-follow',
   'activitypub-http-broadcast-parallel',
@@ -166,13 +206,16 @@ const jobTypes: JobType[] = [
   'move-to-object-storage',
   'move-to-file-system',
   'notify',
+  'regenerate-playlist-thumbnails',
   'transcoding-job-builder',
   'video-channel-import',
   'video-file-import',
+  'video-files-lifecycle',
   'video-import',
   'video-live-ending',
   'video-redundancy',
   'video-studio-edition',
+  'video-duplicate',
   'video-transcription',
   'videos-stats',
   'create-user-export',
@@ -180,7 +223,35 @@ const jobTypes: JobType[] = [
   'video-transcoding'
 ]
 
+/**
+ * Job types a secondary process may consume.
+ *
+ * They do not touch state owned by a single process (live sessions, transcoding files on local storage)
+ */
+const secondaryProcessJobTypes = new Set<JobType>([
+  'activitypub-http-broadcast-parallel',
+  'activitypub-http-broadcast',
+  'activitypub-http-unicast',
+
+  // The import reads the staged archive and creates videos, avatars, etc. in object storage
+  'import-user-archive',
+
+  // Redundancy files are in object storage
+  'video-redundancy'
+])
+
+// Their concurrency applies to all the processes, not to each worker
+const globalConcurrencyJobTypes = new Set<JobType>([
+  'activitypub-http-broadcast' // Required for activities ordering. Can be improved in the future using multiple queues + a sharding system
+])
+
+const cancelableJobTypes: JobType[] = [ 'video-transcoding', 'video-transcription', 'video-studio-edition', 'generate-video-storyboard' ]
+
 const silentFailure = new Set<JobType>([ 'activitypub-http-unicast' ])
+
+// Recommended by BullMQ: let ioredis retry forever so blocking commands are not rejected during a transient
+// socket drop, and skip the ready check that would otherwise stall the reconnection
+const bullMQRedisOptions: RedisOptions = { maxRetriesPerRequest: null, enableReadyCheck: false }
 
 class JobQueue {
   private static instance: JobQueue
@@ -192,6 +263,10 @@ class JobQueue {
   private flowProducer: FlowProducer
 
   private initialized = false
+  private started = false
+  // Requested before the start of the workers
+  private pausedBeforeStart = false
+
   private jobRedisPrefix: string
 
   private constructor () {
@@ -204,24 +279,39 @@ class JobQueue {
 
     this.jobRedisPrefix = 'bull-' + WEBSERVER.HOST
 
+    // A secondary process still has to *enqueue* every job type so all the queues are built
+    // Only the workers are restricted to the job types the process is allowed to consume.
+    const consumedJobTypes = isSecondaryProcess()
+      ? secondaryProcessJobTypes
+      : new Set(Object.keys(handlers))
+
+    if (isSecondaryProcess()) {
+      logger.info('Job queue restricted to %d job types.', consumedJobTypes.size, { jobTypes: Array.from(consumedJobTypes) })
+    }
+
     for (const handlerName of Object.keys(handlers)) {
-      this.buildWorker(handlerName)
+      if (consumedJobTypes.has(handlerName)) this.buildWorker(handlerName)
+
       this.buildQueue(handlerName)
       this.buildQueueEvent(handlerName)
     }
 
     this.flowProducer = new FlowProducer({
-      connection: Redis.getRedisClientOptions('FlowProducer'),
+      connection: Redis.getRedisClientOptions('FlowProducer', bullMQRedisOptions),
       prefix: this.jobRedisPrefix
     })
     this.flowProducer.on('error', err => {
       logger.error('Error in flow producer', { err })
     })
 
-    this.addRepeatableJobs()
+    // Only the primary enqueues repeatable jobs, so they are not duplicated by multiple processes
+    if (!isSecondaryProcess()) this.addRepeatableJobs()
 
     registerConfigChangedHandler(() => {
       for (const handlerName of Object.keys(handlers)) {
+        // Not every job type has a worker in this process
+        if (!this.workers[handlerName]) continue
+
         this.workers[handlerName].concurrency = this.getJobConcurrency(handlerName)
       }
     })
@@ -232,23 +322,33 @@ class JobQueue {
       autorun: false,
       concurrency: this.getJobConcurrency(handlerName),
       prefix: this.jobRedisPrefix,
-      connection: Redis.getRedisClientOptions('Worker'),
-      maxStalledCount: 10
+      connection: Redis.getRedisClientOptions('Worker', bullMQRedisOptions),
+      maxStalledCount: 10,
+      lockDuration: JOB_STALLED_DETECTION.LOCK_DURATION,
+      stalledInterval: JOB_STALLED_DETECTION.STALLED_INTERVAL
     }
 
-    const handler = function (job: Job) {
+    const handler = function (options: { job: Job, signal: AbortSignal }) {
+      const { job, signal } = options
+
       const timeout = JOB_TTL[handlerName]
-      const p = handlers[handlerName](job)
+      if (!timeout) return handlers[handlerName](job, signal)
 
-      if (!timeout) return p
+      const timeoutId = setTimeout(() => {
+        worker.cancelJob(job.id, 'Timeout exceeded')
+      }, timeout)
 
-      return timeoutPromise(p, timeout)
+      return handlers[handlerName](job, signal)
+        .finally(() => clearTimeout(timeoutId))
     }
 
-    const processor = async (jobArg: Job) => {
-      const job = await Hooks.wrapObject(jobArg, 'filter:job-queue.process.params', { type: handlerName })
+    const processor = (jobArg: Job, _, signal: AbortSignal) => {
+      // So every logger call performed by the handler is tagged with the job, without having to inject tags manually
+      return logger.withContext([ handlerName, jobArg.id ], async () => {
+        const job = await Hooks.wrapObject(jobArg, 'filter:job-queue.process.params', { type: handlerName })
 
-      return Hooks.wrapPromiseFun(handler, job, 'filter:job-queue.process.result')
+        return Hooks.wrapPromiseFun(handler, { job, signal }, 'filter:job-queue.process.result')
+      })
     }
 
     const worker = new Worker(handlerName, processor, workerOptions)
@@ -260,7 +360,10 @@ class JobQueue {
 
       logger.log(logLevel, 'Cannot execute job %s in queue %s.', job.id, handlerName, { payload: job.data, err })
 
-      if (job.attemptsMade < job.opts.attempts && errorHandlers[handlerName]) {
+      // Don't check attempts made if it's cancelled (UnrecoverableError)
+      const isFinalFailure = job.attemptsMade >= (job.opts.attempts ?? 1) || err?.name === 'UnrecoverableError'
+
+      if (isFinalFailure && errorHandlers[handlerName]) {
         errorHandlers[handlerName](job, err)
           .catch(err => logger.error('Cannot run error handler for job failure %d in queue %s.', job.id, handlerName, { err }))
       }
@@ -275,7 +378,7 @@ class JobQueue {
 
   private buildQueue (handlerName: JobType) {
     const queueOptions: QueueOptions = {
-      connection: Redis.getRedisClientOptions('Queue'),
+      connection: Redis.getRedisClientOptions('Queue', bullMQRedisOptions),
       prefix: this.jobRedisPrefix
     }
 
@@ -286,6 +389,12 @@ class JobQueue {
 
     this.queues[handlerName] = queue
 
+    const globalConcurrencyPromise = globalConcurrencyJobTypes.has(handlerName)
+      ? queue.setGlobalConcurrency(this.getJobConcurrency(handlerName))
+      : queue.removeGlobalConcurrency()
+
+    globalConcurrencyPromise.catch(err => logger.error('Cannot update global concurrency of job queue ' + handlerName, { err }))
+
     queue.removeDeprecatedPriorityKey()
       .catch(err => logger.error('Cannot remove bullmq deprecated priority keys of ' + handlerName, { err }))
   }
@@ -293,7 +402,7 @@ class JobQueue {
   private buildQueueEvent (handlerName: JobType) {
     const queueEventsOptions: QueueEventsOptions = {
       autorun: false,
-      connection: Redis.getRedisClientOptions('QueueEvent'),
+      connection: Redis.getRedisClientOptions('QueueEvent', bullMQRedisOptions),
       prefix: this.jobRedisPrefix
     }
 
@@ -307,39 +416,94 @@ class JobQueue {
 
   // ---------------------------------------------------------------------------
 
-  async terminate () {
-    const promises = Object.keys(this.workers)
+  // Stop processing jobs, but this process can still create jobs
+  // Use force: true to not wait for active jobs to complete (they will be retried when detected as stalled)
+  async closeWorkers (options: { force: boolean }) {
+    await Promise.all(Object.values(this.workers).map(worker => worker.close(options.force)))
+  }
+
+  // Cannot create jobs anymore
+  async closeQueues () {
+    // Every job type has a queue and a queue event
+    const promises = Object.keys(this.queues)
       .map(handlerName => {
-        const worker: Worker = this.workers[handlerName]
         const queue: Queue = this.queues[handlerName]
         const queueEvent: QueueEvents = this.queueEvents[handlerName]
 
         return Promise.all([
-          worker.close(false),
           queue.close(),
           queueEvent.close()
         ])
       })
 
-    return Promise.all(promises)
+    await Promise.all(promises)
+
+    await this.flowProducer?.close()
   }
 
   start () {
-    const promises = Object.keys(this.workers)
+    const promises = Object.keys(this.queueEvents)
       .map(handlerName => {
         const worker: Worker = this.workers[handlerName]
         const queueEvent: QueueEvents = this.queueEvents[handlerName]
 
         return Promise.all([
-          worker.run(),
+          worker
+            ? worker.run()
+            : undefined,
           queueEvent.run()
         ])
       })
 
+    this.started = true
+
+    if (this.pausedBeforeStart) {
+      this.pauseWorkers()
+        .catch(err => logger.error('Cannot pause job queue.', { err }))
+    }
+
     return Promise.all(promises)
   }
 
-  async pause () {
+  // Other processes are notified asynchronously: they may still pick up a job just after this call
+  async pause (options: { processRoles?: ProcessRole[] } = {}) {
+    const { processRoles = PROCESS_ROLES } = options
+
+    await RedisChannels.jobQueueState.publish({ action: 'pause', processRoles, senderId: currentProcessId })
+
+    if (processRoles.includes(getProcessRole())) await this.pauseWorkers()
+  }
+
+  async resume (options: { processRoles?: ProcessRole[] } = {}) {
+    const { processRoles = PROCESS_ROLES } = options
+
+    await RedisChannels.jobQueueState.publish({ action: 'resume', processRoles, senderId: currentProcessId })
+
+    if (processRoles.includes(getProcessRole())) await this.resumeWorkers()
+  }
+
+  // The job queue can be paused/resumed by any process of the platform
+  async listenForStateChanges () {
+    await RedisChannels.jobQueueState.subscribe(({ action, processRoles, senderId }) => {
+      if (senderId === currentProcessId) return
+      if (!processRoles.includes(getProcessRole())) return
+
+      const promise = action === 'pause'
+        ? this.pauseWorkers()
+        : this.resumeWorkers()
+
+      return promise
+        .then(() => logger.info(`Job queue ${action === 'pause' ? 'paused' : 'resumed'} as requested by another process.`))
+        .catch(err => logger.error(`Cannot ${action} job queue requested by another process.`, { err }))
+    })
+  }
+
+  private async pauseWorkers () {
+    if (!this.started) {
+      this.pausedBeforeStart = true
+      return
+    }
+
     for (const handlerName of Object.keys(this.workers)) {
       const worker: Worker = this.workers[handlerName]
 
@@ -347,11 +511,17 @@ class JobQueue {
     }
   }
 
-  resume () {
+  private async resumeWorkers () {
+    // Resuming a worker that is not running would start it
+    if (!this.started) {
+      this.pausedBeforeStart = false
+      return
+    }
+
     for (const handlerName of Object.keys(this.workers)) {
       const worker: Worker = this.workers[handlerName]
 
-      worker.resume()
+      await worker.resume()
     }
   }
 
@@ -371,7 +541,10 @@ class JobQueue {
       return
     }
 
-    const jobOptions = this.buildJobOptions(options.type as JobType, pick(options, [ 'priority', 'delay', 'deduplicationId' ]))
+    const jobOptions = this.buildJobOptions(
+      options.type,
+      pick(options, [ 'priority', 'delay', 'deduplicationId', 'deduplicationKeepLastIfActive' ])
+    )
 
     return queue.add('job', options.payload, jobOptions)
   }
@@ -412,7 +585,10 @@ class JobQueue {
       opts: {
         failParentOnFailure: true,
 
-        ...this.buildJobOptions(job.type as JobType, pick(job, [ 'priority', 'delay', 'failParentOnFailure', 'deduplicationId' ]))
+        ...this.buildJobOptions(
+          job.type,
+          pick(job, [ 'priority', 'delay', 'failParentOnFailure', 'deduplicationId', 'deduplicationKeepLastIfActive' ])
+        )
       }
     }
   }
@@ -426,7 +602,8 @@ class JobQueue {
 
       deduplication: options.deduplicationId
         ? {
-          id: options.deduplicationId
+          id: options.deduplicationId,
+          keepLastIfActive: options.deduplicationKeepLastIfActive
         }
         : undefined,
 
@@ -491,15 +668,77 @@ class JobQueue {
       const counts = await queue.getJobCounts()
 
       for (const s of states) {
-        total += counts[s]
+        total += counts[s] ?? 0
       }
     }
 
     return total
   }
 
+  async getJob (jobType: JobType, jobId: string): Promise<Job> {
+    const queue = this.queues[jobType]
+    if (!queue) throw new Error(`Unknown queue ${jobType}`)
+
+    return queue.getJob(jobId)
+  }
+
+  // Wait for the job pending with this deduplication id, if any
+  // Rejects if the job fails or doesn't finish before the timeout
+  async waitForDeduplicatedJob (options: {
+    type: JobType
+    deduplicationId: string
+    timeoutMs: number
+  }) {
+    const { type, deduplicationId, timeoutMs } = options
+
+    // The deduplication key is removed when its job finishes
+    const jobId = await this.queues[type].getDeduplicationJobId(deduplicationId)
+    if (!jobId) return
+
+    const job = await this.getJob(type, jobId)
+    if (!job) return
+
+    await job.waitUntilFinished(this.queueEvents[type], timeoutMs)
+  }
+
+  async canCancelJob (jobType: JobType, job: Job) {
+    if (!cancelableJobTypes.includes(jobType)) return false
+
+    const isActive = await job.isActive()
+
+    return isActive
+  }
+
+  // The job may be processed by another process: ask every process to cancel it
+  async cancelJob (jobType: JobType, job: Job) {
+    logger.info('Cancelling job %s in queue %s.', job.id, job.queueName)
+
+    // First, so the job is cancelled if this process runs it, even if Redis fails
+    this.cancelLocalJob(jobType, job.id)
+
+    await RedisChannels.jobCancel.publish({ jobType, jobId: job.id, senderId: currentProcessId })
+  }
+
+  async listenForJobCancels () {
+    await RedisChannels.jobCancel.subscribe(({ jobType, jobId, senderId }) => {
+      if (senderId === currentProcessId) return
+
+      this.cancelLocalJob(jobType, jobId)
+    })
+  }
+
+  private cancelLocalJob (jobType: JobType, jobId: string) {
+    // This process does not run this kind of job
+    const worker = this.workers[jobType]
+    if (!worker) return
+
+    if (worker.cancelJob(jobId, 'Job cancelled by admin')) {
+      logger.info('Job %s in queue %s cancelled.', jobId, jobType)
+    }
+  }
+
   private buildStateFilter (state?: JobState) {
-    if (!state) return Array.from(jobStates)
+    if (!state) return Array.from(allJobStates)
 
     const states = [ state ]
 

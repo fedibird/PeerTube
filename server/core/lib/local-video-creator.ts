@@ -4,18 +4,20 @@ import {
   LiveVideoLatencyMode,
   NSFWFlag,
   PeerTubeError,
+  VideoAIUsage,
   VideoChannelActivityAction,
+  VideoCommercialContent,
   VideoCreate,
   VideoEmbedPrivacyPolicy,
   VideoEmbedPrivacyPolicyType,
   VideoPrivacy,
+  VideoState,
   VideoStateType
 } from '@peertube/peertube-models'
 import { buildUUID } from '@peertube/peertube-node-utils'
-import { retryTransactionWrapper } from '@server/helpers/database-utils.js'
-import { LoggerTagsFn, logger } from '@server/helpers/logger.js'
+import { afterCommitIfTransaction, retryTransactionWrapper, runTransaction } from '@server/helpers/database-utils.js'
+import { createLogger } from '@server/helpers/logger.js'
 import { CONFIG } from '@server/initializers/config.js'
-import { sequelizeTypescript } from '@server/initializers/database.js'
 import { ScheduleVideoUpdateModel } from '@server/models/video/schedule-video-update.js'
 import { VideoChannelActivityModel } from '@server/models/video/video-channel-activity.js'
 import { VideoLiveReplaySettingModel } from '@server/models/video/video-live-replay-setting.js'
@@ -23,28 +25,28 @@ import { VideoLiveScheduleModel } from '@server/models/video/video-live-schedule
 import { VideoLiveModel } from '@server/models/video/video-live.js'
 import { VideoPasswordModel } from '@server/models/video/video-password.js'
 import { VideoModel } from '@server/models/video/video.js'
-import { MChannel, MChannelAccountLight, MUserAccountId, MVideoFile, MVideoFull } from '@server/types/models/index.js'
+import { MChannel, MChannelAccountLight, MUserAccountId, MVideoFileInfoHash, MVideoFull } from '@server/types/models/index.js'
 import { FilteredModelAttributes } from '@server/types/sequelize.js'
 import { FfprobeData } from 'fluent-ffmpeg'
-import { move } from 'fs-extra/esm'
 import { getLocalVideoActivityPubUrl } from './activitypub/url.js'
-import { federateVideoIfNeeded } from './activitypub/videos/federate.js'
-import { AutomaticTagger } from './automatic-tags/automatic-tagger.js'
-import { setAndSaveVideoAutomaticTags } from './automatic-tags/automatic-tags.js'
+import { createVideoAutomaticTagsJob } from './automatic-tags/automatic-tags.js'
 import { Hooks } from './plugins/hooks.js'
 import { createLocalVideoThumbnailsFromImage, createLocalVideoThumbnailsFromVideo } from './thumbnail.js'
 import { autoBlacklistVideoIfNeeded } from './video-blacklist.js'
 import { replaceChapters, replaceChaptersFromDescriptionIfNeeded } from './video-chapters.js'
-import { buildNewFile, createVideoSource } from './video-file.js'
+import { buildNewFile, createVideoSource, FFmpegInput, storeNewWebVideoFile } from './video-file.js'
 import { addVideoJobsAfterCreation } from './video-jobs.js'
-import { VideoPathManager } from './video-path-manager.js'
 import { setVideoTags } from './video.js'
+
+const logger = createLogger('video')
 
 type VideoAttributes = Omit<VideoCreate, 'channelId'> & {
   duration: number
   isLive: boolean
   state: VideoStateType
   inputFilename: string
+
+  firstPublishedAt?: string
 
   embedPrivacyPolicy?: VideoEmbedPrivacyPolicyType
 }
@@ -76,11 +78,14 @@ type VideoAttributeHookFilter =
   | 'filter:api.video.upload.video-attribute.result'
   | 'filter:api.video.live.video-attribute.result'
 
-export class LocalVideoCreator {
-  private readonly lTags: LoggerTagsFn
+type FileInput = {
+  input: { path: string } | { url: string, size: number, extname: string, stagingKey: string }
+  probe: FfprobeData
+}
 
-  private readonly videoFilePath: string | undefined
-  private readonly videoFileProbe: FfprobeData
+export class LocalVideoCreator {
+  private readonly fileInput: FileInput | undefined
+  private readonly fileInputProbe: FfprobeData
 
   private readonly videoAttributes: VideoAttributes
   private readonly liveAttributes: LiveAttributes | undefined
@@ -89,17 +94,16 @@ export class LocalVideoCreator {
   private readonly videoAttributeResultHook: VideoAttributeHookFilter
 
   private video: MVideoFull
-  private videoFile: MVideoFile
-  private videoPath: string
+  private videoFile: MVideoFileInfoHash
+  private storedFileInput: FFmpegInput
+  private videoFileInput: string // Local path or URL (staging) read to generate thumbnails
+
+  private cleanupLocalVideoFile: () => Promise<void>
+  private rollbackLocalVideoFile: () => Promise<void>
 
   constructor (
     private readonly options: {
-      lTags: LoggerTagsFn
-
-      videoFile: {
-        path: string
-        probe: FfprobeData
-      }
+      fileInput: FileInput | null // null with a live
 
       videoAttributes: VideoAttributes
       liveAttributes: LiveAttributes
@@ -116,8 +120,8 @@ export class LocalVideoCreator {
       }
     }
   ) {
-    this.videoFilePath = options.videoFile?.path
-    this.videoFileProbe = options.videoFile?.probe
+    this.fileInput = options.fileInput
+    this.fileInputProbe = options.fileInput?.probe
 
     this.videoAttributes = options.videoAttributes
     this.liveAttributes = options.liveAttributes
@@ -125,23 +129,58 @@ export class LocalVideoCreator {
     this.channel = options.channel
 
     this.videoAttributeResultHook = options.videoAttributeResultHook
-
-    this.lTags = options.lTags
   }
 
   async create () {
     this.video = new VideoModel(
       await Hooks.wrapObject(this.buildVideo(this.videoAttributes, this.channel), this.videoAttributeResultHook)
-    ) as MVideoFull
+    )
 
+    return logger.withContext([ this.video.uuid ], async () => {
+      try {
+        const result = await this.runCreate()
+        await this.cleanupLocalVideoFile?.()
+
+        return result
+      } catch (err) {
+        await this.rollbackLocalVideoFile?.()
+        throw err
+      }
+    })
+  }
+
+  private async runCreate () {
     this.video.VideoChannel = this.channel
     this.video.url = getLocalVideoActivityPubUrl(this.video)
 
-    if (this.videoFilePath) {
-      this.videoFile = await buildNewFile({ path: this.videoFilePath, mode: 'web-video', ffprobe: this.videoFileProbe })
+    if (this.fileInput) {
+      const { input } = this.fileInput
 
-      this.videoPath = VideoPathManager.Instance.getFSVideoFileOutputPath(this.video, this.videoFile)
-      await move(this.videoFilePath, this.videoPath)
+      this.videoFile = await buildNewFile({
+        input,
+        mode: 'web-video',
+        ffprobe: this.fileInputProbe
+      }) as MVideoFileInfoHash
+
+      // Keep a local copy of the file until the end of the creation, even if it is stored in object storage
+      // A staged file is copied server side instead, and read from its staging URL
+      const { localPath, cleanup, rollback } = await storeNewWebVideoFile({
+        video: this.video,
+        videoFile: this.videoFile,
+        input
+      })
+
+      // The local copy if any or the original input (staging URL)
+      this.storedFileInput = localPath
+        ? { path: localPath }
+        : input
+
+      this.videoFileInput = 'path' in this.storedFileInput
+        ? this.storedFileInput.path
+        : this.storedFileInput.url
+
+      this.cleanupLocalVideoFile = cleanup
+      this.rollbackLocalVideoFile = rollback
 
       this.video.aspectRatio = buildAspectRatio({ width: this.videoFile.width, height: this.videoFile.height })
     }
@@ -149,7 +188,7 @@ export class LocalVideoCreator {
     const thumbnails = await this.createThumbnails()
 
     await retryTransactionWrapper(() => {
-      return sequelizeTypescript.transaction(async transaction => {
+      return runTransaction(async transaction => {
         await this.video.save({ transaction })
 
         await VideoChannelActivityModel.addVideoActivity({
@@ -171,9 +210,6 @@ export class LocalVideoCreator {
 
         await setVideoTags({ video: this.video, tags: this.videoAttributes.tags, transaction })
 
-        const automaticTags = await new AutomaticTagger().buildVideoAutomaticTags({ video: this.video, transaction })
-        await setAndSaveVideoAutomaticTags({ video: this.video, automaticTags, transaction })
-
         // Schedule an update in the future?
         if (this.videoAttributes.scheduleUpdate) {
           await ScheduleVideoUpdateModel.create({
@@ -194,6 +230,7 @@ export class LocalVideoCreator {
         await autoBlacklistVideoIfNeeded({
           video: this.video,
           user: this.options.user,
+          holdIfAutoTagPolicy: false,
           isRemote: false,
           isNew: true,
           isNewFile: true,
@@ -235,15 +272,16 @@ export class LocalVideoCreator {
         }
 
         if (this.videoFile) {
-          transaction.afterCommit(() => {
+          afterCommitIfTransaction(transaction, () => {
             addVideoJobsAfterCreation({
               video: this.video,
               videoFile: this.videoFile,
               generateTranscription: this.videoAttributes.generateTranscription ?? true
-            }).catch(err => logger.error('Cannot build new video jobs of %s.', this.video.uuid, { err, ...this.lTags(this.video.uuid) }))
+            }).catch(err => logger.error('Cannot build new video jobs of %s.', this.video.uuid, { err }))
           })
         } else {
-          await federateVideoIfNeeded(this.video, true, transaction)
+          // The job federates the live
+          createVideoAutomaticTagsJob({ video: this.video, moderation: 'apply', trigger: 'new-video', federate: true, transaction })
         }
       }).catch(err => {
         // Reset elements to reinsert them in the database
@@ -261,8 +299,8 @@ export class LocalVideoCreator {
     if (this.videoAttributes.inputFilename) {
       await createVideoSource({
         inputFilename: this.videoAttributes.inputFilename,
-        inputPath: this.videoPath,
-        inputProbe: this.videoFileProbe,
+        inputFile: this.storedFileInput,
+        inputProbe: this.fileInputProbe,
         video: this.video
       })
     }
@@ -289,11 +327,23 @@ export class LocalVideoCreator {
     return createLocalVideoThumbnailsFromVideo({
       video: this.video,
       videoFile: this.videoFile,
-      ffprobe: this.videoFileProbe
+      fileInput: this.videoFileInput,
+      ffprobe: this.fileInputProbe
     })
   }
 
   private buildVideo (videoInfo: VideoAttributes, channel: MChannel) {
+    const privacy = videoInfo.privacy || VideoPrivacy.PRIVATE
+
+    const now = new Date()
+
+    let firstPublishedAt: Date = null
+    if (videoInfo.firstPublishedAt) {
+      firstPublishedAt = new Date(videoInfo.firstPublishedAt)
+    } else if (privacy !== VideoPrivacy.PRIVATE && videoInfo.state === VideoState.PUBLISHED) {
+      firstPublishedAt = now
+    }
+
     return {
       name: videoInfo.name,
       state: videoInfo.state,
@@ -302,6 +352,9 @@ export class LocalVideoCreator {
       licence: videoInfo.licence ?? CONFIG.DEFAULTS.PUBLISH.LICENCE,
       language: videoInfo.language,
       commentsPolicy: videoInfo.commentsPolicy ?? CONFIG.DEFAULTS.PUBLISH.COMMENTS_POLICY,
+      recommendationScope: videoInfo.recommendationScope ?? CONFIG.DEFAULTS.PUBLISH.RECOMMENDATION_SCOPE,
+      aiUsage: videoInfo.aiUsage ?? VideoAIUsage.NOT_SPECIFIED,
+      commercialContent: videoInfo.commercialContent ?? VideoCommercialContent.NONE,
       downloadEnabled: videoInfo.downloadEnabled ?? CONFIG.DEFAULTS.PUBLISH.DOWNLOAD_ENABLED,
       waitTranscoding: videoInfo.waitTranscoding || false,
 
@@ -313,16 +366,18 @@ export class LocalVideoCreator {
 
       description: videoInfo.description,
       support: videoInfo.support,
-      privacy: videoInfo.privacy || VideoPrivacy.PRIVATE,
+      privacy,
       isLive: videoInfo.isLive,
       channelId: channel.id,
       originallyPublishedAt: videoInfo.originallyPublishedAt
         ? new Date(videoInfo.originallyPublishedAt)
         : null,
 
+      firstPublishedAt,
+
       publishedAt: this.videoAttributes.scheduleUpdate?.updateAt
         ? new Date(this.videoAttributes.scheduleUpdate?.updateAt)
-        : undefined,
+        : now,
 
       uuid: buildUUID(),
       duration: videoInfo.duration

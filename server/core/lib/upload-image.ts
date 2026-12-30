@@ -1,12 +1,16 @@
-import { LogoType, UploadImageType, UploadImageType_Type } from '@peertube/peertube-models'
+import { FileStorage, LogoType, UploadImageType, UploadImageType_Type } from '@peertube/peertube-models'
 import { buildUUID, getLowercaseExtension } from '@peertube/peertube-node-utils'
-import { buildImageSize, processImage } from '@server/helpers/image-utils.js'
+import { buildImageSize, processImage, processImagesOrCleanup, processSVG } from '@server/helpers/image-utils.js'
+import { storeCommonFile } from '@server/lib/object-storage/common-files.js'
 import { UploadImageModel } from '@server/models/application/upload-image.js'
-import { copy, remove } from 'fs-extra/esm'
-import { retryTransactionWrapper } from '../helpers/database-utils.js'
+import { remove } from 'fs-extra/esm'
+import { join } from 'path'
+import { retryTransactionWrapper, runTransaction } from '../helpers/database-utils.js'
+import { CONFIG } from '../initializers/config.js'
 import { UPLOAD_IMAGES_SIZE } from '../initializers/constants.js'
-import { sequelizeTypescript } from '../initializers/database.js'
 import { MActorUploadImages } from '../types/models/index.js'
+
+type ProcessedUploadImage = { imageName: string, imageSize: { width: number, height: number } }
 
 export async function replaceUploadImage (options: {
   actor: MActorUploadImages
@@ -15,11 +19,21 @@ export async function replaceUploadImage (options: {
 }) {
   const { actor, imagePhysicalFile, type } = options
 
-  const processedImages = await generateImageSizes(imagePhysicalFile.path, type)
-  await remove(imagePhysicalFile.path)
+  let processedImages: ProcessedUploadImage[]
+
+  try {
+    // Upload before the transaction is opened
+    processedImages = await generateImageSizesAndUploadIfNeeded(imagePhysicalFile.path, type)
+  } finally {
+    await remove(imagePhysicalFile.path)
+  }
+
+  const storage = CONFIG.OBJECT_STORAGE.ENABLED
+    ? FileStorage.OBJECT_STORAGE
+    : FileStorage.FILE_SYSTEM
 
   return retryTransactionWrapper(() =>
-    sequelizeTypescript.transaction(async t => {
+    runTransaction(async t => {
       const imagesToDelete = await UploadImageModel.listByActorAndType(actor, type, t)
 
       for (const toDelete of imagesToDelete) {
@@ -34,6 +48,7 @@ export async function replaceUploadImage (options: {
           height: toCreate.imageSize.height,
           width: toCreate.imageSize.width,
           fileUrl: null,
+          storage,
           type,
           actorId: actor.id
         }, { transaction: t })
@@ -44,36 +59,58 @@ export async function replaceUploadImage (options: {
   )
 }
 
-async function generateImageSizes (imagePath: string, type: UploadImageType_Type) {
-  if (imagePath.endsWith('.svg')) {
-    const extension = getLowercaseExtension(imagePath)
-    const imageName = buildUUID() + extension
-    const destination = UploadImageModel.getFSPathOf(imageName)
+async function generateImageSizesAndUploadIfNeeded (imagePath: string, type: UploadImageType_Type): Promise<ProcessedUploadImage[]> {
+  const generated = await generateImageSizes(imagePath, type)
 
-    await copy(imagePath, destination)
-
-    return [ { imageName, imageSize: { width: null, height: null } } ]
+  if (CONFIG.OBJECT_STORAGE.ENABLED) {
+    // Upload only when all sizes have been generated, so an invalid image doesn't leave orphan objects
+    try {
+      await Promise.all(generated.map(({ imageName, destination }) => storeCommonFile('uploads', destination, imageName)))
+    } finally {
+      await Promise.all(generated.map(({ destination }) => remove(destination)))
+    }
   }
 
-  return Promise.all(UPLOAD_IMAGES_SIZE[type].map(size => generateImageSize({ ...size, imagePath })))
+  return generated.map(({ imageName, imageSize }) => ({ imageName, imageSize }))
 }
 
-async function generateImageSize (options: {
-  imagePath: string
-  width: number
-  height: number
-}) {
-  const { imagePath, width, height } = options
-
-  const imageSize = await buildImageSize(imagePath, { width, height })
-
+async function generateImageSizes (
+  imagePath: string,
+  type: UploadImageType_Type
+): Promise<(ProcessedUploadImage & { destination: string })[]> {
   const extension = getLowercaseExtension(imagePath)
-  const imageName = buildUUID() + extension
-  const destination = UploadImageModel.getFSPathOf(imageName)
 
-  await processImage({ path: imagePath, destination, newSize: imageSize, keepOriginal: true })
+  if (imagePath.endsWith('.svg')) {
+    const imageName = buildUUID() + extension
+    const destination = buildUploadImageDestination(imageName)
 
-  return { imageName, imageSize }
+    await processSVG({ path: imagePath, destination })
+
+    return [ { imageName, imageSize: { width: null, height: null }, destination } ]
+  }
+
+  return processImagesOrCleanup(UPLOAD_IMAGES_SIZE[type].map(({ width, height }) => {
+    const imageName = buildUUID() + extension
+    const destination = buildUploadImageDestination(imageName)
+
+    return {
+      destination,
+      process: async () => {
+        const imageSize = await buildImageSize(imagePath, { width, height })
+
+        await processImage({ path: imagePath, destination, newSize: imageSize, keepOriginal: true })
+
+        return { imageName, imageSize, destination }
+      }
+    }
+  }))
+}
+
+// Generate in tmp when the final destination is object storage
+function buildUploadImageDestination (imageName: string) {
+  if (CONFIG.OBJECT_STORAGE.ENABLED) return join(CONFIG.STORAGE.TMP_DIR, imageName)
+
+  return UploadImageModel.getFSPathOf(imageName)
 }
 
 // ---------------------------------------------------------------------------
@@ -85,7 +122,7 @@ export async function deleteUploadImages (options: {
   const { actor, type } = options
 
   return retryTransactionWrapper(() => {
-    return sequelizeTypescript.transaction(async t => {
+    return runTransaction(async t => {
       const imagesToDelete = await UploadImageModel.listByActorAndType(actor, type, t)
 
       for (const toDelete of imagesToDelete) {

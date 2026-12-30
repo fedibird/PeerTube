@@ -1,8 +1,8 @@
 import { HttpStatusCode, UserRight } from '@peertube/peertube-models'
-import { logger, loggerTagsFactory } from '@server/helpers/logger.js'
-import { federateVideoIfNeeded } from '@server/lib/activitypub/videos/index.js'
-import { updateM3U8AndShaPlaylist } from '@server/lib/hls.js'
-import { removeAllWebVideoFiles, removeHLSFile, removeHLSPlaylist, removeWebVideoFile } from '@server/lib/video-file.js'
+import { auditLog, buildVideoFileAuditEntity, getAuditActorFromRes } from '@server/lib/audit-log/index.js'
+import { createLogger } from '@server/helpers/logger.js'
+import { scheduleVideoFederation } from '@server/lib/activitypub/videos/index.js'
+import { removeAllWebVideoFiles, removeHLSFiles, removeHLSPlaylist, removeWebVideoFile } from '@server/lib/video-file.js'
 import { VideoFileModel } from '@server/models/video/video-file.js'
 import express from 'express'
 import validator from 'validator'
@@ -18,7 +18,8 @@ import {
   videoGetValidatorFactory
 } from '../../../middlewares/index.js'
 
-const lTags = loggerTagsFactory('api', 'video')
+const logger = createLogger('api', 'video')
+
 const filesRouter = express.Router()
 
 filesRouter.get(
@@ -77,26 +78,33 @@ async function getVideoFileMetadata (req: express.Request, res: express.Response
 async function removeHLSPlaylistController (req: express.Request, res: express.Response) {
   const video = res.locals.videoFull
 
-  logger.info('Deleting HLS playlist of %s.', video.url, lTags(video.uuid))
-  await removeHLSPlaylist(video)
+  return logger.withContext([ video.uuid ], async () => {
+    logger.info('Deleting HLS playlist of %s.', video.url)
+    await removeHLSPlaylist(video)
 
-  await federateVideoIfNeeded(video, false, undefined)
+    auditLog.delete(getAuditActorFromRes(res), () => buildVideoFileAuditEntity({ video, type: 'hls', videoFileId: null }))
 
-  return res.sendStatus(HttpStatusCode.NO_CONTENT_204)
+    scheduleVideoFederation({ video })
+
+    return res.sendStatus(HttpStatusCode.NO_CONTENT_204)
+  })
 }
 
 async function removeHLSFileController (req: express.Request, res: express.Response) {
   const video = res.locals.videoFull
   const videoFileId = +req.params.videoFileId
 
-  logger.info('Deleting HLS file %d of %s.', videoFileId, video.url, lTags(video.uuid))
+  return logger.withContext([ video.uuid ], async () => {
+    logger.info('Deleting HLS file %d of %s.', videoFileId, video.url)
 
-  const playlist = await removeHLSFile(video, videoFileId)
-  if (playlist) await updateM3U8AndShaPlaylist(video, playlist)
+    await removeHLSFiles(video, [ videoFileId ])
 
-  await federateVideoIfNeeded(video, false, undefined)
+    auditLog.delete(getAuditActorFromRes(res), () => buildVideoFileAuditEntity({ video, type: 'hls', videoFileId }))
 
-  return res.sendStatus(HttpStatusCode.NO_CONTENT_204)
+    scheduleVideoFederation({ video })
+
+    return res.sendStatus(HttpStatusCode.NO_CONTENT_204)
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -104,22 +112,30 @@ async function removeHLSFileController (req: express.Request, res: express.Respo
 async function removeAllWebVideoFilesController (req: express.Request, res: express.Response) {
   const video = res.locals.videoFull
 
-  logger.info('Deleting Web Video files of %s.', video.url, lTags(video.uuid))
+  return logger.withContext([ video.uuid ], async () => {
+    logger.info('Deleting Web Video files of %s.', video.url)
 
-  await removeAllWebVideoFiles(video)
-  await federateVideoIfNeeded(video, false, undefined)
+    await removeAllWebVideoFiles(video)
 
-  return res.sendStatus(HttpStatusCode.NO_CONTENT_204)
+    auditLog.delete(getAuditActorFromRes(res), () => buildVideoFileAuditEntity({ video, type: 'web-video', videoFileId: null }))
+    scheduleVideoFederation({ video })
+
+    return res.sendStatus(HttpStatusCode.NO_CONTENT_204)
+  })
 }
 
 async function removeWebVideoFileController (req: express.Request, res: express.Response) {
   const video = res.locals.videoFull
-
   const videoFileId = +req.params.videoFileId
-  logger.info('Deleting Web Video file %d of %s.', videoFileId, video.url, lTags(video.uuid))
 
-  await removeWebVideoFile(video, videoFileId)
-  await federateVideoIfNeeded(video, false, undefined)
+  return logger.withContext([ video.uuid ], async () => {
+    logger.info('Deleting Web Video file %d of %s.', videoFileId, video.url)
 
-  return res.sendStatus(HttpStatusCode.NO_CONTENT_204)
+    await removeWebVideoFile(video, videoFileId)
+
+    auditLog.delete(getAuditActorFromRes(res), () => buildVideoFileAuditEntity({ video, type: 'web-video', videoFileId }))
+    scheduleVideoFederation({ video })
+
+    return res.sendStatus(HttpStatusCode.NO_CONTENT_204)
+  })
 }

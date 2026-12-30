@@ -1,13 +1,13 @@
-import { VideoFileStreamType, VideoResolution } from '@peertube/peertube-models'
+import { VideoFileStream, VideoFileStreamType, VideoResolution } from '@peertube/peertube-models'
 import { computeOutputFPS } from '@server/helpers/ffmpeg/framerate.js'
-import { logger, loggerTagsFactory } from '@server/helpers/logger.js'
+import { createLogger } from '@server/helpers/logger.js'
 import { CONFIG } from '@server/initializers/config.js'
 import { DEFAULT_AUDIO_MERGE_FPS, DEFAULT_AUDIO_MERGE_RESOLUTION } from '@server/initializers/constants.js'
 import { Hooks } from '@server/lib/plugins/hooks.js'
 import { MUserId, MVideoFile, MVideoFull } from '@server/types/models/index.js'
 import { buildOriginalFileResolution, computeResolutionsToTranscode } from '../../transcoding-resolutions.js'
 
-const lTags = loggerTagsFactory('transcoding')
+const logger = createLogger('transcoding')
 
 export type TranscodingPriorityType = 'required' | 'optional'
 
@@ -15,15 +15,19 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
   async createOptimizeOrMergeAudioJobs (options: {
     video: MVideoFull
     videoFile: MVideoFile
-    isNewVideo: boolean
     user: MUserId
   }) {
-    const { video, videoFile, isNewVideo, user } = options
+    const { video, videoFile, user } = options
 
     let mergeOrOptimizePayload: P
     let children: P[][] = []
 
-    const inputStreams = video.getStreamTypes()
+    // Merge audio job will create a video stream from the audio file & preview image
+    // Expect HLS jobs to generate this video stream, so the web video file is not deleted after audio HLS generation
+    const inputStreams: VideoFileStreamType[] = videoFile.isAudio()
+      ? [ VideoFileStream.AUDIO, VideoFileStream.VIDEO ]
+      : video.getStreamTypes()
+
     const transcodingRequestAt = new Date().toISOString()
 
     let maxFPS: number
@@ -38,7 +42,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
 
       mergeOrOptimizePayload = this.buildMergeAudioPayload({
         video,
-        isNewVideo,
         inputFile: videoFile,
         resolution: maxResolution,
         fps: maxFPS,
@@ -53,7 +56,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
 
       mergeOrOptimizePayload = this.buildOptimizePayload({
         video,
-        isNewVideo,
         inputFile: videoFile,
         resolution: maxResolution,
         fps: maxFPS,
@@ -76,7 +78,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
           resolution: maxResolution,
           fps: maxFPS,
           video,
-          isNewVideo,
 
           inputStreams,
           transcodingRequestAt,
@@ -97,7 +98,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
             resolution: 0,
             fps: 0,
             video,
-            isNewVideo,
 
             inputStreams,
             transcodingRequestAt,
@@ -116,7 +116,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
       inputVideoResolution: maxResolution,
       inputVideoFPS: maxFPS,
       hasAudio: videoFile.hasAudio(),
-      isNewVideo,
       hlsAudioAlreadyGenerated
     })
 
@@ -138,17 +137,16 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
     transcodingType: 'hls' | 'web-video'
     video: MVideoFull
     resolutions: number[]
-    isNewVideo: boolean
     user: MUserId | null
   }) {
-    const { video, transcodingType, resolutions, isNewVideo } = options
+    const { video, transcodingType, resolutions } = options
     const separatedAudio = CONFIG.TRANSCODING.HLS.SPLIT_AUDIO_AND_VIDEO
     const transcodingRequestAt = new Date().toISOString()
 
     const inputStreams = video.getStreamTypes()
     const maxResolution = Math.max(...resolutions)
 
-    logger.info(`Manually creating transcoding jobs for ${transcodingType}`, { resolutions, maxResolution, ...lTags(video.uuid) })
+    logger.info(`Manually creating transcoding jobs for ${transcodingType}`, { resolutions, maxResolution })
 
     const inputFPS = video.getMaxFPS()
 
@@ -165,7 +163,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
               video,
               resolution,
               fps,
-              isNewVideo,
               separatedAudio,
               canMoveVideoState: true,
               inputStreams,
@@ -181,7 +178,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
               video,
               resolution,
               fps,
-              isNewVideo,
               canMoveVideoState: true,
               transcodingPriority: 'optional'
             })
@@ -200,7 +196,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
         video,
         resolution: VideoResolution.H_NOVIDEO,
         fps,
-        isNewVideo,
         separatedAudio,
         canMoveVideoState: true,
         transcodingRequestAt,
@@ -218,7 +213,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
     inputVideoFPS: number
     inputStreams: VideoFileStreamType[]
     hasAudio: boolean
-    isNewVideo: boolean
     hlsAudioAlreadyGenerated: boolean
     transcodingRequestAt: string
   }) {
@@ -227,7 +221,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
       inputVideoResolution,
       inputVideoFPS,
       inputStreams,
-      isNewVideo,
       hlsAudioAlreadyGenerated,
       hasAudio,
       transcodingRequestAt
@@ -249,7 +242,7 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
       options
     )
 
-    logger.debug('Lower resolutions built for %s.', video.uuid, { resolutionsEnabled, ...lTags(video.uuid) })
+    logger.debug('Lower resolutions built for %s.', video.uuid, { resolutionsEnabled })
 
     const sequentialPayloads: P[][] = []
 
@@ -272,7 +265,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
             video,
             resolution,
             fps,
-            isNewVideo,
             canMoveVideoState: true,
             transcodingPriority: 'optional'
           })
@@ -294,7 +286,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
             video,
             resolution,
             fps,
-            isNewVideo,
             separatedAudio: hasAudio && CONFIG.TRANSCODING.HLS.SPLIT_AUDIO_AND_VIDEO,
             canMoveVideoState: true,
             transcodingPriority: 'optional',
@@ -330,7 +321,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
   protected abstract buildMergeAudioPayload (options: {
     video: MVideoFull
     inputFile: MVideoFile
-    isNewVideo: boolean
     resolution: number
     fps: number
 
@@ -340,7 +330,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
 
   protected abstract buildOptimizePayload (options: {
     video: MVideoFull
-    isNewVideo: boolean
     inputFile: MVideoFile
     resolution: number
     fps: number
@@ -353,7 +342,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
     video: MVideoFull
     resolution: number
     fps: number
-    isNewVideo: boolean
     separatedAudio: boolean
 
     deleteWebVideoFiles?: boolean // default false
@@ -369,7 +357,6 @@ export abstract class AbstractJobBuilder<P extends { transcodingPriority: Transc
     video: MVideoFull
     resolution: number
     fps: number
-    isNewVideo: boolean
 
     transcodingPriority: TranscodingPriorityType
     canMoveVideoState: boolean

@@ -1,7 +1,9 @@
+import { isIdOrUUIDValid, isUUIDValid, toCompleteUUID } from '@server/helpers/custom-validators/misc.js'
 import express from 'express'
 import { param, validationResult } from 'express-validator'
-import { isIdOrUUIDValid, toCompleteUUID } from '@server/helpers/custom-validators/misc.js'
-import { logger } from '../../../helpers/logger.js'
+import { createLogger } from '../../../helpers/logger.js'
+
+const logger = createLogger()
 
 function areValidationErrors (
   req: express.Request,
@@ -10,17 +12,19 @@ function areValidationErrors (
     omitLog?: boolean
     omitBodyLog?: boolean
     tags?: (number | string)[]
-  } = {}) {
+  } = {}
+) {
   const { omitLog = false, omitBodyLog = false, tags = [] } = options
 
   if (!omitLog) {
     logger.debug(
       'Checking %s - %s parameters',
-      req.method, req.originalUrl,
+      req.method,
+      req.originalUrl,
       {
         body: omitBodyLog
           ? 'omitted'
-          : req.body,
+          : omitCurrentPassword(req.body),
         params: req.params,
         query: req.query,
         files: req.files,
@@ -54,6 +58,14 @@ function isValidVideoIdParam (paramName: string) {
     .custom(isIdOrUUIDValid).withMessage('Should have a valid video id (id, short UUID or UUID)')
 }
 
+// Don't accept the numeric id, to not allow to enumerate videos
+// Use it on endpoints that don't check if the user can see the video
+function isValidVideoUUIDParam (paramName: string) {
+  return param(paramName)
+    .customSanitizer(toCompleteUUID)
+    .custom(isUUIDValid).withMessage('Should have a valid video UUID (short UUID or UUID)')
+}
+
 function isValidPlaylistIdParam (paramName: string) {
   return param(paramName)
     .customSanitizer(toCompleteUUID)
@@ -62,8 +74,17 @@ function isValidPlaylistIdParam (paramName: string) {
 
 // ---------------------------------------------------------------------------
 
+function omitCurrentPassword (body: any) {
+  if (!body || typeof body !== 'object' || body.currentPassword === undefined) return body
+
+  return { ...body, currentPassword: 'omitted' }
+}
+
+// ---------------------------------------------------------------------------
+
 export {
   areValidationErrors,
+  isValidPlaylistIdParam,
   isValidVideoIdParam,
-  isValidPlaylistIdParam
+  isValidVideoUUIDParam
 }

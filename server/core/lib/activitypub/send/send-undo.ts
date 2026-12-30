@@ -1,6 +1,7 @@
 import { ActivityAudience, ActivityDislike, ActivityLike, ActivityUndo, ActivityUndoObject, ContextType } from '@peertube/peertube-models'
 import { Transaction } from 'sequelize'
-import { logger } from '../../../helpers/logger.js'
+import { afterCommitIfTransaction } from '../../../helpers/database-utils.js'
+import { createLogger } from '../../../helpers/logger.js'
 import { VideoModel } from '../../../models/video/video.js'
 import {
   MActor,
@@ -27,7 +28,9 @@ import {
   unicastTo
 } from './shared/send-utils.js'
 
-function sendUndoFollow (actorFollow: MActorFollowActors, t: Transaction) {
+const logger = createLogger()
+
+function sendUndoFollow (actorFollow: Pick<MActorFollowActors, 'url' | 'ActorFollower' | 'ActorFollowing'>, t: Transaction | undefined) {
   const me = actorFollow.ActorFollower
   const following = actorFollow.ActorFollowing
 
@@ -41,7 +44,7 @@ function sendUndoFollow (actorFollow: MActorFollowActors, t: Transaction) {
   const followActivity = buildFollowActivity(actorFollow.url, me, following)
   const undoActivity = undoActivityData(undoUrl, me, followActivity)
 
-  t.afterCommit(() => {
+  afterCommitIfTransaction(t, () => {
     return unicastTo({
       data: undoActivity,
       byActor: me,
@@ -135,7 +138,7 @@ function undoActivityData<T extends ActivityUndoObject> (
 
   return audiencify(
     {
-      type: 'Undo' as 'Undo',
+      type: 'Undo',
       id: url,
       actor: byActor.url,
       object

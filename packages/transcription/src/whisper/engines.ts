@@ -11,7 +11,7 @@ export const engines: TranscriptionEngine[] = [
     license: 'MIT',
     supportedModelFormats: [ 'PyTorch' ],
     languageDetection: true,
-    version: '20231117'
+    version: '20250625'
   },
   {
     name: 'whisper-ctranslate2',
@@ -23,6 +23,6 @@ export const engines: TranscriptionEngine[] = [
     license: 'MIT',
     supportedModelFormats: [ 'CTranslate2' ],
     languageDetection: true,
-    version: '0.4.4'
+    version: '0.5.8'
   }
 ]

@@ -1,5 +1,5 @@
 import { CommonModule } from '@angular/common'
-import { booleanAttribute, Component, forwardRef, inject, input, model } from '@angular/core'
+import { booleanAttribute, Component, forwardRef, inject, input, model, ChangeDetectionStrategy } from '@angular/core'
 import { ControlValueAccessor, FormsModule, NG_VALUE_ACCESSOR } from '@angular/forms'
 import { ScreenService } from '@app/core'
 import { SelectRadioItem } from '@pt-types'
@@ -17,6 +17,7 @@ import { SelectRadioItem } from '@pt-types'
       multi: true
     }
   ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [ FormsModule, CommonModule ]
 })
 export class SelectRadioComponent implements ControlValueAccessor {
@@ -26,6 +27,9 @@ export class SelectRadioComponent implements ControlValueAccessor {
   readonly label = input<string>()
   readonly isGroup = input(false, { transform: booleanAttribute })
   readonly labelSecondary = input(false, { transform: booleanAttribute })
+
+  // Id of an external element labelling the radio group, if the label input is not used
+  readonly ariaLabelledby = input<string>()
 
   private readonly screenService = inject(ScreenService)
 
@@ -60,7 +64,19 @@ export class SelectRadioComponent implements ControlValueAccessor {
   }
 
   getRadioId (item: SelectRadioItem) {
-    return this.inputId() + '-' + item.id
+    // Item ids may come from plugins and contain characters that are invalid in an HTML id
+    return this.inputId() + '-' + String(item.id).replace(/[^\w-]/g, '_')
+  }
+
+  getLabelId () {
+    return this.inputId() + '-label'
+  }
+
+  getLabelledBy () {
+    if (this.ariaLabelledby()) return this.ariaLabelledby()
+    if (this.label()) return this.getLabelId()
+
+    return null
   }
 
   isInMobileView () {

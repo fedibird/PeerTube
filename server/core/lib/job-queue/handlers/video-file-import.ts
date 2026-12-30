@@ -1,19 +1,21 @@
-import { Job } from 'bullmq'
-import { copy } from 'fs-extra/esm'
+import { getVideoStreamDimensionsInfo } from '@peertube/peertube-ffmpeg'
 import { VideoFileImportPayload } from '@peertube/peertube-models'
-import { createTorrentAndSetInfoHash } from '@server/lib/webtorrent.js'
 import { CONFIG } from '@server/initializers/config.js'
-import { federateVideoIfNeeded } from '@server/lib/activitypub/videos/index.js'
+import { scheduleVideoFederation } from '@server/lib/activitypub/videos/index.js'
+import { buildNewFile, storeNewWebVideoFile } from '@server/lib/video-file.js'
+import { buildMoveVideoJob } from '@server/lib/video-jobs.js'
 import { VideoPathManager } from '@server/lib/video-path-manager.js'
+import { createTorrentForFileFromPath } from '@server/lib/webtorrent.js'
+import { VideoInfohashModel } from '@server/models/video/video-infohash.js'
 import { VideoModel } from '@server/models/video/video.js'
 import { MVideoFull } from '@server/types/models/index.js'
-import { getVideoStreamDimensionsInfo } from '@peertube/peertube-ffmpeg'
-import { logger } from '../../../helpers/logger.js'
+import { Job } from 'bullmq'
+import { createLogger } from '../../../helpers/logger.js'
 import { JobQueue } from '../job-queue.js'
-import { buildMoveVideoJob } from '@server/lib/video-jobs.js'
-import { buildNewFile } from '@server/lib/video-file.js'
 
-async function processVideoFileImport (job: Job) {
+const logger = createLogger()
+
+export async function processVideoFileImport (job: Job) {
   const payload = job.data as VideoFileImportPayload
   logger.info('Processing video file import in job %s.', job.id)
 
@@ -24,55 +26,74 @@ async function processVideoFileImport (job: Job) {
     return undefined
   }
 
-  await updateVideoFile(video, payload.filePath)
+  return logger.withContext([ video.uuid ], async () => {
+    await updateVideoFile(video, payload.filePath)
 
-  if (CONFIG.OBJECT_STORAGE.ENABLED) {
-    await JobQueue.Instance.createJob(
-      await buildMoveVideoJob({
-        type: 'move-to-object-storage',
-        video,
-        moveVideoState: {
-          isNewVideo: false,
-          previousVideoState: video.state
-        }
-      })
-    )
-  } else {
-    await federateVideoIfNeeded(video, false)
-  }
+    if (CONFIG.OBJECT_STORAGE.ENABLED) {
+      await JobQueue.Instance.createJob(
+        await buildMoveVideoJob({
+          type: 'move-to-object-storage',
+          video,
+          moveVideoState: {
+            previousVideoState: video.state
+          }
+        })
+      )
+    } else {
+      scheduleVideoFederation({ video })
+    }
 
-  return video
+    return video
+  })
 }
 
 // ---------------------------------------------------------------------------
-
-export {
-  processVideoFileImport
-}
-
+// Private
 // ---------------------------------------------------------------------------
 
 async function updateVideoFile (video: MVideoFull, inputFilePath: string) {
-  const { resolution } = await getVideoStreamDimensionsInfo(inputFilePath)
-  const currentVideoFile = video.VideoFiles.find(videoFile => videoFile.resolution === resolution)
+  const mutexReleaser = await VideoPathManager.Instance.lockFiles(video.uuid)
 
-  if (currentVideoFile) {
-    // Remove old file and old torrent
-    await video.removeWebVideoFile(currentVideoFile)
-    // Remove the old video file from the array
-    video.VideoFiles = video.VideoFiles.filter(f => f !== currentVideoFile)
+  try {
+    const { resolution } = await getVideoStreamDimensionsInfo(inputFilePath)
+    const currentVideoFile = video.VideoFiles.find(videoFile => videoFile.resolution === resolution)
 
-    await currentVideoFile.destroy()
+    if (currentVideoFile) {
+      // Remove old file and old torrent
+      await video.removeWebVideoFile(currentVideoFile)
+      // Remove the old video file from the array
+      video.VideoFiles = video.VideoFiles.filter(f => f !== currentVideoFile)
+
+      await currentVideoFile.destroy()
+    }
+
+    const newVideoFile = await buildNewFile({ mode: 'web-video', input: { path: inputFilePath } })
+    newVideoFile.videoId = video.id
+
+    const { localPath, cleanup, rollback } = await storeNewWebVideoFile({
+      video,
+      videoFile: newVideoFile,
+      input: { path: inputFilePath },
+      keepInput: true
+    })
+
+    try {
+      const { infoHash, torrentFilename, torrentStorage } = await createTorrentForFileFromPath(video, newVideoFile, localPath)
+      newVideoFile.torrentFilename = torrentFilename
+      newVideoFile.torrentStorage = torrentStorage
+      await newVideoFile.save()
+
+      const infohashModel = await VideoInfohashModel.replaceFileInfohash(newVideoFile.id, infoHash)
+
+      video.VideoFiles.push(Object.assign(newVideoFile, { InfoHash: infohashModel }))
+
+      await cleanup()
+    } catch (err) {
+      // The file was not saved in database: also remove it from its storage, so it is not left orphaned
+      await rollback()
+      throw err
+    }
+  } finally {
+    mutexReleaser()
   }
-
-  const newVideoFile = await buildNewFile({ mode: 'web-video', path: inputFilePath })
-  newVideoFile.videoId = video.id
-
-  const outputPath = VideoPathManager.Instance.getFSVideoFileOutputPath(video, newVideoFile)
-  await copy(inputFilePath, outputPath)
-
-  video.VideoFiles.push(newVideoFile)
-  await createTorrentAndSetInfoHash(video, newVideoFile)
-
-  await newVideoFile.save()
 }

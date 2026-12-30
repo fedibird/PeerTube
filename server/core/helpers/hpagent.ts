@@ -2,7 +2,7 @@
 
 import http from 'http'
 import https from 'https'
-import { Socket, TcpNetConnectOpts } from 'net'
+import { Duplex } from 'stream'
 import { URL } from 'url'
 
 type Options = {
@@ -15,7 +15,8 @@ type Options = {
 }
 
 export class HttpProxyAgent extends http.Agent {
-  private readonly proxy: URL
+  // JS private field: not serialized when an error that references the agent is logged
+  readonly #proxy: URL
   private readonly keepAlive: boolean
 
   constructor (options: Options) {
@@ -25,16 +26,16 @@ export class HttpProxyAgent extends http.Agent {
 
     this.keepAlive = options.keepAlive
 
-    this.proxy = typeof proxy === 'string'
+    this.#proxy = typeof proxy === 'string'
       ? new URL(proxy)
       : proxy
   }
 
-  createConnection (options: TcpNetConnectOpts, callback?: (err: Error, socket: Socket) => void) {
+  createConnection (options: http.ClientRequestArgs, callback?: (err: Error, socket: Duplex) => void): undefined {
     const requestOptions = {
       method: 'CONNECT',
-      host: this.proxy.hostname,
-      port: this.proxy.port,
+      host: this.#proxy.hostname,
+      port: this.#proxy.port,
       path: `${options.host}:${options.port}`,
       setHost: false,
       headers: { connection: this.keepAlive ? 'keep-alive' : 'close', host: `${options.host}:${options.port}` },
@@ -43,19 +44,19 @@ export class HttpProxyAgent extends http.Agent {
       servername: undefined as string
     }
 
-    if (this.proxy.username || this.proxy.password) {
+    if (this.#proxy.username || this.#proxy.password) {
       const base64 = Buffer.from(
-        `${decodeURIComponent(this.proxy.username || '')}:${decodeURIComponent(this.proxy.password || '')}`
+        `${decodeURIComponent(this.#proxy.username || '')}:${decodeURIComponent(this.#proxy.password || '')}`
       ).toString('base64')
 
       requestOptions.headers['proxy-authorization'] = `Basic ${base64}`
     }
 
-    if (this.proxy.protocol === 'https:') {
-      requestOptions.servername = this.proxy.hostname
+    if (this.#proxy.protocol === 'https:') {
+      requestOptions.servername = this.#proxy.hostname
     }
 
-    const request = (this.proxy.protocol === 'http:' ? http : https).request(requestOptions)
+    const request = (this.#proxy.protocol === 'http:' ? http : https).request(requestOptions)
     request.once('connect', (response, socket, head) => {
       request.removeAllListeners()
       socket.removeAllListeners()
@@ -81,7 +82,8 @@ export class HttpProxyAgent extends http.Agent {
 }
 
 export class HttpsProxyAgent extends https.Agent {
-  private readonly proxy: URL
+  // JS private field: not serialized when an error that references the agent is logged
+  readonly #proxy: URL
   private readonly keepAlive: boolean
 
   constructor (options: Options) {
@@ -91,16 +93,16 @@ export class HttpsProxyAgent extends https.Agent {
 
     this.keepAlive = options.keepAlive
 
-    this.proxy = typeof proxy === 'string'
+    this.#proxy = typeof proxy === 'string'
       ? new URL(proxy)
       : proxy
   }
 
-  createConnection (options: TcpNetConnectOpts, callback?: (err: Error, socket: Socket) => void) {
+  createConnection (options: https.RequestOptions, callback?: (err: Error, socket: Duplex) => void): undefined {
     const requestOptions = {
       method: 'CONNECT',
-      host: this.proxy.hostname,
-      port: this.proxy.port,
+      host: this.#proxy.hostname,
+      port: this.#proxy.port,
       path: `${options.host}:${options.port}`,
       setHost: false,
       headers: { connection: this.keepAlive ? 'keep-alive' : 'close', host: `${options.host}:${options.port}` },
@@ -109,21 +111,20 @@ export class HttpsProxyAgent extends https.Agent {
       servername: undefined as string
     }
 
-    if (this.proxy.username || this.proxy.password) {
+    if (this.#proxy.username || this.#proxy.password) {
       const base64 = Buffer.from(
-        `${decodeURIComponent(this.proxy.username || '')}:${decodeURIComponent(this.proxy.password || '')}
-      `
+        `${decodeURIComponent(this.#proxy.username || '')}:${decodeURIComponent(this.#proxy.password || '')}`
       ).toString('base64')
 
       requestOptions.headers['proxy-authorization'] = `Basic ${base64}`
     }
 
     // Necessary for the TLS check with the proxy to succeed.
-    if (this.proxy.protocol === 'https:') {
-      requestOptions.servername = this.proxy.hostname
+    if (this.#proxy.protocol === 'https:') {
+      requestOptions.servername = this.#proxy.hostname
     }
 
-    const request = (this.proxy.protocol === 'http:' ? http : https).request(requestOptions)
+    const request = (this.#proxy.protocol === 'http:' ? http : https).request(requestOptions)
     request.once('connect', (response, socket, head) => {
       request.removeAllListeners()
       socket.removeAllListeners()

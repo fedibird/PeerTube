@@ -1,13 +1,16 @@
 import { Account } from '../actors/index.js'
+import { BooleanBothQuery } from '../search/boolean-both-query.model.js'
 import { VideoChannel } from '../videos/channel/video-channel.model.js'
 import { NSFWPolicyType } from '../videos/nsfw-policy.type.js'
+import { VideoAIUsageType } from '../videos/video-ai-usage.enum.js'
 import { VideoPlaylistType_Type } from '../videos/playlist/video-playlist-type.model.js'
 import { UserAdminFlagType } from './user-flag.model.js'
 import { UserNotificationSetting } from './user-notification-setting.model.js'
 import { UserRoleType } from './user-role.js'
 
-type UserVideoChannel = Omit<VideoChannel, 'ownerAccount'> & {
+export type UserVideoChannel = Omit<VideoChannel, 'ownerAccount'> & {
   ownerAccountId: number
+  ownerAccountName: string
 }
 export interface User {
   id: number
@@ -16,13 +19,14 @@ export interface User {
   pendingEmail: string | null
 
   emailVerified: boolean
-  emailPublic: boolean
 
   nsfwPolicy: NSFWPolicyType
   nsfwFlagsDisplayed: number
   nsfwFlagsHidden: number
   nsfwFlagsBlurred: number
   nsfwFlagsWarned: number
+
+  aiUsagesHidden: VideoAIUsageType[]
 
   adminFlags?: UserAdminFlagType
 
@@ -34,6 +38,8 @@ export interface User {
 
   videosHistoryEnabled: boolean
   videoLanguages: string[]
+  videoCategories: number[]
+  videoLive: BooleanBothQuery
   language: string
 
   role: {

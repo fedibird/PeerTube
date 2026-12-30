@@ -1,6 +1,7 @@
 import { addQueryParams, escapeHTML } from '@peertube/peertube-core-utils'
-import { HttpStatusCode, VideoPrivacy } from '@peertube/peertube-models'
+import { HttpStatusCode, VideoPrivacy, VideoResolution } from '@peertube/peertube-models'
 import { Memoize } from '@server/helpers/memoize.js'
+import { getCachedMuteOfServer } from '@server/lib/blocklist.js'
 import { getVideoRSSFeeds } from '@server/lib/rss.js'
 import { VideoCaptionModel } from '@server/models/video/video-caption.js'
 import express from 'express'
@@ -32,7 +33,7 @@ export class VideoHtml {
     }
 
     // Let Angular application handle errors
-    if (!video || isVideoInPrivateDirectory(video.privacy) || video.VideoBlacklist) {
+    if (!await this.canBuildVideoTags(video, videoId)) {
       res.status(HttpStatusCode.NOT_FOUND_404)
       return html
     }
@@ -57,7 +58,7 @@ export class VideoHtml {
 
     const [ html, video ] = await Promise.all([ PageHtml.getEmbedHTML(), videoPromise ])
 
-    if (!video || isVideoInPrivateDirectory(video.privacy) || video.VideoBlacklist) {
+    if (!await this.canBuildVideoTags(video, videoId)) {
       return buildEmptyEmbedHTML({ html, video })
     }
 
@@ -79,6 +80,17 @@ export class VideoHtml {
   // Private
   // ---------------------------------------------------------------------------
 
+  private static async canBuildVideoTags (video: MVideoSeo, videoId: string) {
+    if (!video || isVideoInPrivateDirectory(video.privacy) || video.VideoBlacklist) return false
+
+    // Unlisted videos can only be fetched using their UUID
+    if (video.privacy === VideoPrivacy.UNLISTED && !validator.default.isUUID(videoId, 4)) return false
+
+    if (await getCachedMuteOfServer(video.VideoChannel.Account)) return false
+
+    return true
+  }
+
   private static buildVideoHTML (options: {
     req: express.Request
 
@@ -97,6 +109,10 @@ export class VideoHtml {
 
     let customHTML = TagsHtml.addTitleTag(html, video.name)
     customHTML = TagsHtml.addDescriptionTag(customHTML, escapedTruncatedDescription)
+    customHTML = TagsHtml.addServerRenderedContent(customHTML, {
+      escapedTitle: escapeHTML(video.name),
+      markdownDescription: video.description
+    })
 
     const thumbnail = video.getBestThumbnail('16:9')
 
@@ -114,7 +130,7 @@ export class VideoHtml {
       embedIndexation: isEmbed,
 
       image: thumbnail
-        ? { url: WEBSERVER.URL + thumbnail.getFileStaticPath(), width: thumbnail.width, height: thumbnail.height }
+        ? { url: thumbnail.getLocalFileUrl(), width: thumbnail.width, height: thumbnail.height }
         : undefined,
 
       videoOrPlaylist: {
@@ -133,6 +149,8 @@ export class VideoHtml {
       video: {
         publishedAt: video.publishedAt.toISOString(),
         duration: video.duration,
+
+        contentUrl: this.getContentUrl(video),
         views: video.views,
         language: video.language,
         dislikes: video.dislikes,
@@ -148,7 +166,7 @@ export class VideoHtml {
       },
 
       ogType: addOG
-        ? 'video' as 'video'
+        ? 'video'
         : undefined,
 
       twitterCard: addTwitterCard
@@ -161,6 +179,29 @@ export class VideoHtml {
         ? getVideoRSSFeeds(video, req)
         : []
     }, { video })
+  }
+
+  // Crawlers prefer a URL they can fetch and probe themselves over the embed page
+  private static getContentUrl (video: MVideoSeo) {
+    const webVideoFile = this.getSEOWebVideoFile(video)
+    if (webVideoFile) return webVideoFile.getFileUrl(video)
+
+    // HLS only video: fallback on the master playlist
+    return video.getHLSPlaylist()?.getMasterPlaylistUrl(video)
+  }
+
+  // Prefer 720p: crawlers get enough to probe the video without us serving them our biggest file
+  private static getSEOWebVideoFile (video: MVideoSeo) {
+    const files = (video.VideoFiles || []).filter(f => f.resolution !== VideoResolution.H_NOVIDEO)
+    if (files.length === 0) return undefined
+
+    return files.sort((a, b) => {
+      const distance = Math.abs(a.resolution - 720) - Math.abs(b.resolution - 720)
+      if (distance !== 0) return distance
+
+      // prefer smaller file
+      return a.resolution - b.resolution
+    })[0]
   }
 
   private static getOEmbedUrl (video: MVideo, currentQuery: Record<string, string>) {

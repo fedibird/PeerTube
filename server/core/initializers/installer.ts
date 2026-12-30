@@ -1,14 +1,12 @@
 import { UserRole } from '@peertube/peertube-models'
 import { isTestOrDevInstance } from '@peertube/peertube-node-utils'
 import { generateRunnerRegistrationToken } from '@server/helpers/token-generator.js'
-import { getNodeABIVersion } from '@server/helpers/version.js'
+import { MIGRATION_SCRIPT_NAMES } from '@server/lib/migration-scripts/migration-scripts.js'
 import { initPNPM } from '@server/lib/plugins/package-manager.js'
 import { RunnerRegistrationTokenModel } from '@server/models/runner/runner-registration-token.js'
 import { ensureDir, remove } from 'fs-extra/esm'
-import { readdir } from 'fs/promises'
 import { generatePassword } from 'password-generator'
-import { join } from 'path'
-import { logger } from '../helpers/logger.js'
+import { createLogger } from '../helpers/logger.js'
 import { buildUser, createApplicationActor, createUserAccountAndChannelAndPlaylist } from '../lib/user.js'
 import { ApplicationModel } from '../models/application/application.js'
 import { OAuthClientModel } from '../models/oauth/oauth-client.js'
@@ -17,7 +15,9 @@ import { CONFIG } from './config.js'
 import { ADMIN_MEMORABLE_PASSWORD_GENERATION_LENGTH, DIRECTORIES, FILES_CACHE, LAST_MIGRATION_VERSION } from './constants.js'
 import { sequelizeTypescript } from './database.js'
 
-async function installApplication () {
+const logger = createLogger()
+
+export async function installPrimary () {
   try {
     await Promise.all([
       // Database related
@@ -28,6 +28,7 @@ async function installApplication () {
             createOAuthClientIfNotExist(),
             createOAuthAdminIfNotExist(),
             createRunnerRegistrationTokenIfNotExist(),
+            createVideoSearchTriggerIfNotExist(),
             initPNPM()
           ])
         }),
@@ -41,31 +42,16 @@ async function installApplication () {
   }
 }
 
-// ---------------------------------------------------------------------------
+export async function installSecondary () {
+  await removeTmpDirectory()
 
-export {
-  installApplication
+  await createDirectoriesIfNotExist()
+
+  // A secondary installs plugins in its own directory
+  await initPNPM()
 }
 
 // ---------------------------------------------------------------------------
-
-function removeTmpDirectory () {
-  return removeDirectoryOrContent(CONFIG.STORAGE.TMP_DIR)
-}
-
-async function removeDirectoryOrContent (dir: string) {
-  try {
-    await remove(dir)
-  } catch (err) {
-    logger.debug('Cannot remove directory %s. Removing content instead.', dir, { err })
-
-    const files = await readdir(dir)
-
-    for (const file of files) {
-      await remove(join(dir, file))
-    }
-  }
-}
 
 function createDirectoriesIfNotExist () {
   const storage = CONFIG.STORAGE
@@ -92,6 +78,12 @@ function createDirectoriesIfNotExist () {
   tasks.push(ensureDir(DIRECTORIES.HLS_REDUNDANCY))
 
   return Promise.all(tasks)
+}
+
+// ---------------------------------------------------------------------------
+
+async function removeTmpDirectory () {
+  await remove(CONFIG.STORAGE.TMP_DIR)
 }
 
 async function createOAuthClientIfNotExist () {
@@ -170,8 +162,7 @@ async function createApplicationIfNotExist () {
 
   const application = await ApplicationModel.create({
     migrationVersion: LAST_MIGRATION_VERSION,
-    nodeVersion: process.version,
-    nodeABIVersion: getNodeABIVersion()
+    manualMigrationScriptsRun: MIGRATION_SCRIPT_NAMES
   })
 
   return createApplicationActor(application.id)
@@ -186,4 +177,29 @@ async function createRunnerRegistrationTokenIfNotExist () {
   })
 
   await token.save()
+}
+
+async function createVideoSearchTriggerIfNotExist () {
+  try {
+    // video_search_vector() is created in database.ts
+    await sequelizeTypescript.query(`
+    CREATE OR REPLACE FUNCTION "video_search_vector_update"() RETURNS trigger AS $$
+    BEGIN
+      INSERT INTO "videoSearch" ("videoId", "searchVector")
+      VALUES (NEW."id", video_search_vector(NEW.name, NEW.description))
+      ON CONFLICT ("videoId") DO UPDATE SET
+        "searchVector" = EXCLUDED."searchVector";
+      RETURN NEW;
+    END;
+    $$ LANGUAGE plpgsql
+  `)
+
+    await sequelizeTypescript.query(`
+    CREATE OR REPLACE TRIGGER "video_search_vector_trigger"
+    AFTER INSERT OR UPDATE OF name, description ON "video"
+    FOR EACH ROW EXECUTE FUNCTION "video_search_vector_update"()
+  `)
+  } catch (err) {
+    logger.error('Cannot create video search trigger.', { err })
+  }
 }

@@ -18,11 +18,10 @@ import {
   updateNotificationSettingsValidator
 } from '../../../middlewares/validators/users/user-notifications.js'
 import { UserNotificationSettingModel } from '../../../models/user/user-notification-setting.js'
-import { meRouter } from './me.js'
 
 const myNotificationsRouter = express.Router()
 
-meRouter.put(
+myNotificationsRouter.put(
   '/me/notification-settings',
   authenticate,
   updateNotificationSettingsValidator,
@@ -77,7 +76,8 @@ async function updateNotificationSettings (req: express.Request, res: express.Re
     newPeerTubeVersion: body.newPeerTubeVersion,
     newPluginVersion: body.newPluginVersion,
     myVideoTranscriptionGenerated: body.myVideoTranscriptionGenerated,
-    myVideoStudioEditionFinished: body.myVideoStudioEditionFinished
+    myVideoStudioEditionFinished: body.myVideoStudioEditionFinished,
+    automaticBlocklist: body.automaticBlocklist
   }
 
   await UserNotificationSettingModel.updateUserSettings(values, user.id)

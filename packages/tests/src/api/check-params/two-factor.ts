@@ -1,6 +1,6 @@
 /* oxlint-disable @typescript-eslint/no-unused-expressions,@typescript-eslint/require-await */
 
-import { HttpStatusCode } from '@peertube/peertube-models'
+import { HttpStatusCode, UserRole } from '@peertube/peertube-models'
 import {
   cleanupTests,
   createSingleServer,
@@ -8,6 +8,7 @@ import {
   setAccessTokensToServers,
   TwoFactorCommand
 } from '@peertube/peertube-server-commands'
+import { expect } from 'chai'
 
 describe('Test two factor API validators', function () {
   let server: PeerTubeServer
@@ -22,6 +23,11 @@ describe('Test two factor API validators', function () {
   let userPassword: string
   let userRequestToken: string
   let userOTPToken: string
+
+  let moderatorToken: string
+  let moderator2Id: number
+
+  let user2Id: number
 
   // ---------------------------------------------------------------
 
@@ -44,6 +50,21 @@ describe('Test two factor API validators', function () {
       const { id } = await server.users.getMyInfo()
       rootId = id
       rootPassword = server.store.user.password
+    }
+
+    {
+      const result = await server.users.generate('moderator1', UserRole.MODERATOR)
+      moderatorToken = result.token
+    }
+
+    {
+      const result = await server.users.generate('moderator2', UserRole.MODERATOR)
+      moderator2Id = result.userId
+    }
+
+    {
+      const result = await server.users.generate('user2')
+      user2Id = result.userId
     }
   })
 
@@ -88,6 +109,24 @@ describe('Test two factor API validators', function () {
         token: userToken,
         currentPassword: rootPassword,
         expectedStatus: HttpStatusCode.FORBIDDEN_403
+      })
+    })
+
+    it('Should fail to request two factor with a too long current password', async function () {
+      const body = await server.twoFactor.request({
+        userId: rootId,
+        currentPassword: 'super'.repeat(61),
+        expectedStatus: HttpStatusCode.BAD_REQUEST_400
+      })
+
+      expect((body as any).code).to.equal('too_long_password')
+    })
+
+    it('Should fail to request two factor with a non string current password', async function () {
+      await server.twoFactor.request({
+        userId: rootId,
+        currentPassword: 42 as any,
+        expectedStatus: HttpStatusCode.BAD_REQUEST_400
       })
     })
 
@@ -282,6 +321,34 @@ describe('Test two factor API validators', function () {
         currentPassword: userPassword,
         expectedStatus: HttpStatusCode.BAD_REQUEST_400
       })
+    })
+  })
+
+  describe('When a moderator manages two factor of other users', function () {
+    it('Should fail to request two factor of an administrator with a moderator', async function () {
+      await server.twoFactor.request({ userId: rootId, token: moderatorToken, expectedStatus: HttpStatusCode.FORBIDDEN_403 })
+    })
+
+    it('Should fail to request two factor of another moderator with a moderator', async function () {
+      await server.twoFactor.request({ userId: moderator2Id, token: moderatorToken, expectedStatus: HttpStatusCode.FORBIDDEN_403 })
+    })
+
+    it('Should fail to disable two factor of an administrator with a moderator', async function () {
+      await server.twoFactor.disable({ userId: rootId, token: moderatorToken, expectedStatus: HttpStatusCode.FORBIDDEN_403 })
+    })
+
+    it('Should succeed to request, confirm and disable two factor of a regular user with a moderator', async function () {
+      const { otpRequest } = await server.twoFactor.request({ userId: user2Id, token: moderatorToken })
+      const otpToken = TwoFactorCommand.buildOTP({ secret: otpRequest.secret }).generate()
+
+      await server.twoFactor.confirmRequest({
+        userId: user2Id,
+        token: moderatorToken,
+        requestToken: otpRequest.requestToken,
+        otpToken
+      })
+
+      await server.twoFactor.disable({ userId: user2Id, token: moderatorToken })
     })
   })
 

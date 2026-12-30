@@ -1,5 +1,5 @@
+import { FeedEnclosurePreference, HttpStatusCode, PodcastChapters } from '@peertube/peertube-models'
 import { buildUUID } from '@peertube/peertube-node-utils'
-import { HttpStatusCode } from '@peertube/peertube-models'
 import { AbstractCommand, OverrideCommandOptions } from '../shared/index.js'
 
 type FeedType = 'videos' | 'video-comments' | 'subscriptions'
@@ -37,9 +37,10 @@ export class FeedCommand extends AbstractCommand {
       ignoreCache: boolean
       channelId?: number
       playlistId?: number
+      enclosurePreference?: FeedEnclosurePreference
     }
   ) {
-    const { ignoreCache, channelId, playlistId } = options
+    const { ignoreCache, channelId, playlistId, enclosurePreference } = options
     const path = `/feeds/podcast/videos.xml`
 
     const query: { [id: string]: string } = {}
@@ -47,6 +48,7 @@ export class FeedCommand extends AbstractCommand {
     if (ignoreCache) query.v = buildUUID()
     if (channelId) query.videoChannelId = channelId + ''
     if (playlistId) query.playlistId = playlistId + ''
+    if (enclosurePreference) query.enclosurePreference = enclosurePreference
 
     return this.getRequestText({
       ...options,
@@ -79,6 +81,22 @@ export class FeedCommand extends AbstractCommand {
       path,
       query: { ...query, ...cacheQuery },
       accept: 'application/json',
+      implicitToken: false,
+      defaultExpectedStatus: HttpStatusCode.OK_200
+    })
+  }
+
+  getPodcastChapters (
+    options: OverrideCommandOptions & {
+      videoId: number | string
+    }
+  ) {
+    return this.getRequestBody<PodcastChapters>({
+      ...options,
+
+      path: '/feeds/podcast/video-chapters.json',
+      query: { videoId: options.videoId },
+      accept: 'application/json+chapters',
       implicitToken: false,
       defaultExpectedStatus: HttpStatusCode.OK_200
     })

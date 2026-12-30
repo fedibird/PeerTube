@@ -1,4 +1,4 @@
-import { Component, forwardRef, OnInit, inject, input } from '@angular/core'
+import { Component, forwardRef, OnInit, inject, input, ChangeDetectionStrategy } from '@angular/core'
 import { ControlValueAccessor, FormsModule, NG_VALUE_ACCESSOR } from '@angular/forms'
 import { ServerService } from '@app/core'
 import { SelectOptionsItem } from '../../../../types/select-options-item.model'
@@ -10,7 +10,7 @@ import { SelectCheckboxDefaultAllComponent } from './select-checkbox-default-all
 @if (availableCategories) {
   <my-select-checkbox-default-all
     [inputId]="inputId()"
-    [(ngModel)]="selectedCategories"
+    [(ngModel)]="selectedCategories" [ngModelOptions]="{ standalone: true }"
     (ngModelChange)="onModelChange()"
     [availableItems]="availableCategories"
     i18n-placeholder placeholder="Add a new category"
@@ -27,6 +27,7 @@ import { SelectCheckboxDefaultAllComponent } from './select-checkbox-default-all
       multi: true
     }
   ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [ SelectCheckboxDefaultAllComponent, FormsModule ]
 })
 export class SelectCategoriesComponent implements ControlValueAccessor, OnInit {

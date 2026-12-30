@@ -12,7 +12,8 @@ import { isActivityPubUrlValid } from '../../helpers/custom-validators/activityp
 import { CONSTRAINTS_FIELDS, USER_EXPORT_MAX_ITEMS, VIDEO_RATE_TYPES } from '../../initializers/constants.js'
 import { ActorModel } from '../actor/actor.js'
 import { SequelizeModel, getSort, throwIfNotValid } from '../shared/index.js'
-import { SummaryOptions, VideoChannelModel, ScopeNames as VideoChannelScopeNames } from '../video/video-channel.js'
+import { VideoChannelModel, ScopeNames as VideoChannelScopeNames } from '../video/video-channel.js'
+import { VideoBlacklistModel } from '../video/video-blacklist.js'
 import { VideoModel } from '../video/video.js'
 import { AccountModel } from './account.js'
 
@@ -143,7 +144,13 @@ export class AccountVideoRateModel extends SequelizeModel<AccountVideoRateModel>
         },
         {
           model: VideoModel.unscoped(),
-          required: true
+          required: true,
+          include: [
+            {
+              model: VideoBlacklistModel.unscoped(),
+              required: false
+            }
+          ]
         }
       ]
     }
@@ -191,7 +198,7 @@ export class AccountVideoRateModel extends SequelizeModel<AccountVideoRateModel>
             required: true,
             include: [
               {
-                model: VideoChannelModel.scope({ method: [ VideoChannelScopeNames.SUMMARY, { withAccount: true } as SummaryOptions ] }),
+                model: VideoChannelModel.scope({ method: [ VideoChannelScopeNames.SUMMARY, { withAccount: true } ] }),
                 required: true
               }
             ]
@@ -212,7 +219,7 @@ export class AccountVideoRateModel extends SequelizeModel<AccountVideoRateModel>
     const query = `SELECT "accountVideoRate".url FROM "accountVideoRate" ` +
       `INNER JOIN account ON account.id = "accountVideoRate"."accountId" ` +
       `INNER JOIN actor ON "actor"."accountId" = account."id" AND actor."serverId" IS NOT NULL ` +
-      `INNER JOIN video ON video.id = "accountVideoRate"."videoId" AND video.remote IS FALSE`
+      `INNER JOIN video ON video.id = "accountVideoRate"."videoId" AND video.remote = false`
 
     return AccountVideoRateModel.sequelize.query<{ url: string }>(query, {
       type: QueryTypes.SELECT,

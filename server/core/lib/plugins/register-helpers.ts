@@ -1,5 +1,3 @@
-import express from 'express'
-import { Server } from 'http'
 import {
   EncoderOptionsBuilder,
   PluginSettingsManager,
@@ -11,20 +9,25 @@ import {
   VideoPlaylistPrivacyType,
   VideoPrivacyType
 } from '@peertube/peertube-models'
-import { logger } from '@server/helpers/logger.js'
+import { createLogger } from '@server/helpers/logger.js'
 import { onExternalUserAuthenticated } from '@server/lib/auth/external-auth.js'
 import { VideoConstantManagerFactory } from '@server/lib/plugins/video-constant-manager-factory.js'
 import { PluginModel } from '@server/models/server/plugin.js'
 import {
   RegisterServerAuthExternalOptions,
-  RegisterServerAuthExternalResult,
   RegisterServerAuthPassOptions,
   RegisterServerExternalAuthenticatedResult,
   RegisterServerOptions,
   RegisterServerWebSocketRouteOptions
 } from '@server/types/plugins/index.js'
+import { RegisterCommentAutoTaggerOptions, RegisterVideoAutoTaggerOptions } from '@server/types/plugins/register-auto-tagger.model.js'
+import express from 'express'
+import { Server } from 'http'
 import { VideoTranscodingProfilesManager } from '../transcoding/default-transcoding-profiles.js'
 import { buildPluginHelpers } from './plugin-helpers-builder.js'
+import { PluginPrimaryHandler, PluginPrimaryRPC } from './plugin-primary-rpc.js'
+
+const logger = createLogger()
 
 export class RegisterHelpers {
   private readonly transcodingProfiles: {
@@ -49,6 +52,9 @@ export class RegisterHelpers {
   private idAndPassAuths: RegisterServerAuthPassOptions[] = []
   private externalAuths: RegisterServerAuthExternalOptions[] = []
 
+  private commentAutoTaggers: RegisterCommentAutoTaggerOptions[] = []
+  private videoAutoTaggers: RegisterVideoAutoTaggerOptions[] = []
+
   private readonly onSettingsChangeCallbacks: SettingsChangeCallback[] = []
 
   private readonly webSocketRoutes: RegisterServerWebSocketRouteOptions[] = []
@@ -72,6 +78,7 @@ export class RegisterHelpers {
 
     const getRouter = this.buildGetRouter()
     const registerWebSocketRoute = this.buildRegisterWebSocketRoute()
+    const registerPrimaryHandler = this.buildRegisterPrimaryHandler()
 
     const settingsManager = this.buildSettingsManager()
     const storageManager = this.buildStorageManager()
@@ -86,11 +93,6 @@ export class RegisterHelpers {
 
     const transcodingManager = this.buildTranscodingManager()
 
-    const registerIdAndPassAuth = this.buildRegisterIdAndPassAuth()
-    const registerExternalAuth = this.buildRegisterExternalAuth()
-    const unregisterIdAndPassAuth = this.buildUnregisterIdAndPassAuth()
-    const unregisterExternalAuth = this.buildUnregisterExternalAuth()
-
     const peertubeHelpers = buildPluginHelpers(this.server, this.plugin, this.npmName)
 
     return {
@@ -99,6 +101,7 @@ export class RegisterHelpers {
 
       getRouter,
       registerWebSocketRoute,
+      registerPrimaryHandler,
 
       settingsManager,
       storageManager,
@@ -138,10 +141,15 @@ export class RegisterHelpers {
 
       transcodingManager,
 
-      registerIdAndPassAuth,
-      registerExternalAuth,
-      unregisterIdAndPassAuth,
-      unregisterExternalAuth,
+      registerIdAndPassAuth: this.buildRegisterIdAndPassAuth(),
+      registerExternalAuth: this.buildRegisterExternalAuth(),
+      unregisterIdAndPassAuth: this.buildUnregisterIdAndPassAuth(),
+      unregisterExternalAuth: this.buildUnregisterExternalAuth(),
+
+      registerCommentAutoTagger: this.buildRegisterCommentAutoTagger(),
+      registerVideoAutoTagger: this.buildRegisterVideoAutoTagger(),
+      unregisterCommentAutoTagger: this.buildUnregisterCommentAutoTagger(),
+      unregisterVideoAutoTagger: this.buildUnregisterVideoAutoTagger(),
 
       peertubeHelpers
     }
@@ -191,6 +199,18 @@ export class RegisterHelpers {
     return this.webSocketRoutes
   }
 
+  // ---------------------------------------------------------------------------
+
+  getCommentAutoTaggers () {
+    return this.commentAutoTaggers
+  }
+
+  getVideoAutoTaggers () {
+    return this.videoAutoTaggers
+  }
+
+  // ---------------------------------------------------------------------------
+
   private buildGetRouter () {
     return () => this.router
   }
@@ -198,6 +218,17 @@ export class RegisterHelpers {
   private buildRegisterWebSocketRoute () {
     return (options: RegisterServerWebSocketRouteOptions) => {
       this.webSocketRoutes.push(options)
+    }
+  }
+
+  private buildRegisterPrimaryHandler () {
+    return (options: { name: string, handler: PluginPrimaryHandler }) => {
+      if (!options?.name || typeof options.name !== 'string' || typeof options.handler !== 'function') {
+        logger.error('Cannot register primary handler of plugin %s: name or handler are not valid.', this.npmName)
+        return
+      }
+
+      PluginPrimaryRPC.Instance.registerHandler(this.npmName, options.name, options.handler)
     }
   }
 
@@ -254,7 +285,7 @@ export class RegisterHelpers {
             logger.error('Cannot execute onExternalUserAuthenticated.', { npmName: self.npmName, authName: options.authName, err })
           })
         }
-      } as RegisterServerAuthExternalResult
+      }
     }
   }
 
@@ -341,6 +372,46 @@ export class RegisterHelpers {
       removeAllProfilesAndEncoderPriorities () {
         return self.reinitTranscodingProfilesAndEncoders(self.npmName)
       }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+
+  private isAutoTaggerValid (options: RegisterCommentAutoTaggerOptions | RegisterVideoAutoTaggerOptions) {
+    if (!Array.isArray(options?.autoTagNames) || options.autoTagNames.length === 0 || typeof options.handler !== 'function') {
+      logger.error('Cannot register auto tagger of plugin %s: autoTagNames or handler are not valid.', this.npmName, { options })
+
+      return false
+    }
+
+    return true
+  }
+
+  private buildRegisterCommentAutoTagger () {
+    return (options: RegisterCommentAutoTaggerOptions) => {
+      if (!this.isAutoTaggerValid(options)) return
+
+      this.commentAutoTaggers.push(options)
+    }
+  }
+
+  private buildRegisterVideoAutoTagger () {
+    return (options: RegisterVideoAutoTaggerOptions) => {
+      if (!this.isAutoTaggerValid(options)) return
+
+      this.videoAutoTaggers.push(options)
+    }
+  }
+
+  private buildUnregisterCommentAutoTagger () {
+    return (options: RegisterCommentAutoTaggerOptions) => {
+      this.commentAutoTaggers = this.commentAutoTaggers.filter(a => a.handler !== options.handler)
+    }
+  }
+
+  private buildUnregisterVideoAutoTagger () {
+    return (options: RegisterVideoAutoTaggerOptions) => {
+      this.videoAutoTaggers = this.videoAutoTaggers.filter(a => a.handler !== options.handler)
     }
   }
 }

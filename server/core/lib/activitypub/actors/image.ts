@@ -1,8 +1,10 @@
-import { ActorImageType, ActorImageType_Type } from '@peertube/peertube-models'
-import { logger } from '@server/helpers/logger.js'
+import { ActorImageType, ActorImageType_Type, FileStorage, type FileStorageType } from '@peertube/peertube-models'
+import { createLogger } from '@server/helpers/logger.js'
 import { ActorImageModel } from '@server/models/actor/actor-image.js'
 import { MActorImage, MActorImages } from '@server/types/models/index.js'
 import { Transaction } from 'sequelize'
+
+const logger = createLogger()
 
 type ImageInfo = {
   name: string
@@ -10,6 +12,9 @@ type ImageInfo = {
   height: number
   width: number
   cached?: boolean
+
+  // Only meaningful for local images
+  storage?: FileStorageType
 }
 
 async function updateActorImages (actor: MActorImages, type: ActorImageType_Type, imagesInfo: ImageInfo[], t: Transaction) {
@@ -25,9 +30,11 @@ async function updateActorImages (actor: MActorImages, type: ActorImageType_Type
     await deleteActorImages(actor, type, t)
   }
 
-  // Cleanup old images that did not have a width
+  const newWidths = new Set(imagesInfo.map(i => i.width).filter(w => !!w))
+
+  // Cleanup old images that did not have a width, or whose size is not sent anymore
   for (const oldImageModel of getAvatarsOrBanners()) {
-    if (oldImageModel.width) continue
+    if (oldImageModel.width && newWidths.has(oldImageModel.width)) continue
 
     await safeDeleteActorImage(actor, oldImageModel, type, t)
   }
@@ -47,6 +54,7 @@ async function updateActorImages (actor: MActorImages, type: ActorImageType_Type
     const imageModel = await ActorImageModel.create({
       filename: imageInfo.name,
       cached: imageInfo.cached ?? false,
+      storage: imageInfo.storage ?? FileStorage.FILE_SYSTEM,
       fileUrl: imageInfo.fileUrl,
       height: imageInfo.height,
       width: imageInfo.width,
@@ -90,9 +98,9 @@ async function safeDeleteActorImage (actor: MActorImages, toDelete: MActorImage,
 // ---------------------------------------------------------------------------
 
 export {
-  type ImageInfo,
+  deleteActorImages,
   updateActorImages,
-  deleteActorImages
+  type ImageInfo
 }
 
 // ---------------------------------------------------------------------------

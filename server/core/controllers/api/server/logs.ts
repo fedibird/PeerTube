@@ -1,39 +1,69 @@
-import express from 'express'
-import { readdir, readFile } from 'fs/promises'
-import { join } from 'path'
 import { pick } from '@peertube/peertube-core-utils'
 import { ClientLogCreate, HttpStatusCode, ServerLogLevel, UserRight } from '@peertube/peertube-models'
 import { isArray } from '@server/helpers/custom-validators/misc.js'
-import { logger, mtimeSortFilesDesc } from '@server/helpers/logger.js'
+import { buildSearchTags, createLogger, mtimeSortFilesDesc } from '@server/helpers/logger.js'
+import { getFormattedObjects } from '@server/helpers/utils.js'
+import { AuditLogModel } from '@server/models/server/audit-log.js'
+import express from 'express'
+import { readdir, readFile } from 'fs/promises'
+import { join } from 'path'
 import { CONFIG } from '../../../initializers/config.js'
-import { AUDIT_LOG_FILENAME, LOG_FILENAME, MAX_LOGS_OUTPUT_CHARACTERS } from '../../../initializers/constants.js'
-import { asyncMiddleware, authenticate, buildRateLimiter, ensureUserHasRight, optionalAuthenticate } from '../../../middlewares/index.js'
+import { LOG_FILENAME, MAX_AUDIT_LOGS_OUTPUT, MAX_LOGS_OUTPUT_CHARACTERS } from '../../../initializers/constants.js'
+import {
+  asyncMiddleware,
+  auditLogsSortValidator,
+  authenticate,
+  buildRateLimiter,
+  ensureUserHasRight,
+  openapiOperationDoc,
+  optionalAuthenticate,
+  paginationValidator,
+  primaryOnly,
+  setDefaultPagination,
+  setDefaultSort
+} from '../../../middlewares/index.js'
 import { createClientLogValidator, getAuditLogsValidator, getLogsValidator } from '../../../middlewares/validators/logs.js'
 
+const logger = createLogger()
+
 const createClientLogRateLimiter = buildRateLimiter({
+  enabled: CONFIG.RATES_LIMIT.RECEIVE_CLIENT_LOG.ENABLED,
+  name: 'receive-client-log',
   windowMs: CONFIG.RATES_LIMIT.RECEIVE_CLIENT_LOG.WINDOW_MS,
   max: CONFIG.RATES_LIMIT.RECEIVE_CLIENT_LOG.MAX
 })
 
 const logsRouter = express.Router()
 
-logsRouter.post('/logs/client',
+// Log files are read from and written to the log directory of the primary, so set the primaryOnly middleware
+
+logsRouter.post(
+  '/logs/client',
+  primaryOnly,
   createClientLogRateLimiter,
   optionalAuthenticate,
   createClientLogValidator,
   createClientLog
 )
 
-logsRouter.get('/logs',
+logsRouter.get(
+  '/logs',
+  primaryOnly,
   authenticate,
   ensureUserHasRight(UserRight.MANAGE_LOGS),
   getLogsValidator,
   asyncMiddleware(getLogs)
 )
 
-logsRouter.get('/audit-logs',
+logsRouter.get(
+  '/audit-logs', // Stored in the database, accessible by all processes
+  openapiOperationDoc({ operationId: 'getInstanceAuditLogs' }),
   authenticate,
   ensureUserHasRight(UserRight.MANAGE_LOGS),
+  paginationValidator,
+  auditLogsSortValidator,
+  setDefaultSort,
+  setDefaultPagination,
   getAuditLogsValidator,
   asyncMiddleware(getAuditLogs)
 )
@@ -61,16 +91,40 @@ function createClientLog (req: express.Request, res: express.Response) {
   return res.sendStatus(HttpStatusCode.NO_CONTENT_204)
 }
 
-const auditLogNameFilter = generateLogNameFilter(AUDIT_LOG_FILENAME)
 async function getAuditLogs (req: express.Request, res: express.Response) {
-  const output = await generateOutput({
-    startDateQuery: req.query.startDate,
-    endDateQuery: req.query.endDate,
-    level: 'audit',
-    nameFilter: auditLogNameFilter
+  const filters = {
+    search: req.query.search,
+    entityType: req.query.entityType,
+    entityId: req.query.entityId,
+    action: req.query.action,
+    startDate: req.query.startDate ? new Date(req.query.startDate) : undefined,
+    endDate: req.query.endDate ? new Date(req.query.endDate) : undefined
+  }
+
+  if (req.query.format === 'list') {
+    const resultList = await AuditLogModel.listForApi({
+      ...filters,
+
+      start: req.query.start,
+      count: req.query.count,
+      sort: req.query.sort,
+      withTotal: true
+    })
+
+    return res.json(getFormattedObjects(resultList.data, resultList.total))
+  }
+
+  // Default format, kept to not break the API
+  const { data } = await AuditLogModel.listForApi({
+    ...filters,
+
+    start: 0,
+    count: MAX_AUDIT_LOGS_OUTPUT,
+    sort: '-createdAt',
+    withTotal: false
   })
 
-  return res.json(output).end()
+  return res.json(data.reverse().map(l => l.toFormattedJSON()))
 }
 
 const logNameFilter = generateLogNameFilter(LOG_FILENAME)
@@ -79,7 +133,7 @@ async function getLogs (req: express.Request, res: express.Response) {
     startDateQuery: req.query.startDate,
     endDateQuery: req.query.endDate,
     level: req.query.level || 'info',
-    tagsOneOf: req.query.tagsOneOf,
+    tagsOneOf: buildSearchTags(req.query.tagsOneOf),
     nameFilter: logNameFilter
   })
 
@@ -92,13 +146,9 @@ async function generateOutput (options: {
 
   level: ServerLogLevel
   nameFilter: RegExp
-  tagsOneOf?: string[]
+  tagsOneOf?: Set<string>
 }) {
-  const { startDateQuery, level, nameFilter } = options
-
-  const tagsOneOf = Array.isArray(options.tagsOneOf) && options.tagsOneOf.length !== 0
-    ? new Set(options.tagsOneOf)
-    : undefined
+  const { startDateQuery, level, nameFilter, tagsOneOf } = options
 
   const logFiles = await readdir(CONFIG.STORAGE.LOG_DIR)
   const sortedLogFiles = await mtimeSortFilesDesc(logFiles, CONFIG.STORAGE.LOG_DIR)
@@ -143,7 +193,7 @@ async function getOutputFromFile (options: {
 
   let logTime: number
 
-  const logsLevel: { [ id in ServerLogLevel ]: number } = {
+  const logsLevel: { [id in ServerLogLevel]: number } = {
     audit: -1,
     debug: 0,
     info: 1,

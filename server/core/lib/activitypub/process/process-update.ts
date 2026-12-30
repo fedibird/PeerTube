@@ -1,7 +1,6 @@
 import { arrayify } from '@peertube/peertube-core-utils'
 import {
   ActivityPubActor,
-  ActivityPubActorType,
   ActivityUpdate,
   ActivityUpdateObject,
   CacheFileObject,
@@ -10,24 +9,27 @@ import {
   VideoObject
 } from '@peertube/peertube-models'
 import { isActorTypeValid } from '@server/helpers/custom-validators/activitypub/actor.js'
+import { loadVideoByUrl } from '@server/lib/model-loaders/index.js'
 import { isRedundancyAccepted } from '@server/lib/redundancy.js'
 import { isCacheFileObjectValid } from '../../../helpers/custom-validators/activitypub/cache-file.js'
 import { sanitizeAndCheckVideoTorrentObject } from '../../../helpers/custom-validators/activitypub/videos.js'
-import { retryTransactionWrapper } from '../../../helpers/database-utils.js'
-import { logger } from '../../../helpers/logger.js'
-import { sequelizeTypescript } from '../../../initializers/database.js'
+import { retryTransactionWrapper, runTransaction } from '../../../helpers/database-utils.js'
+import { createLogger } from '../../../helpers/logger.js'
 import { ActorModel } from '../../../models/actor/actor.js'
 import { APProcessorOptions } from '../../../types/activitypub-processor.model.js'
 import { MActorFull, MActorSignature } from '../../../types/models/index.js'
 import { fetchAPObjectIfNeeded, getAPId } from '../activity.js'
 import { getOrCreateAPActor } from '../actors/get.js'
 import { APActorUpdater } from '../actors/updater.js'
+import { runWithAPObjectLock } from '../ap-object-lock.js'
 import { createOrUpdateCacheFile } from '../cache-file.js'
 import { upsertAPPlayerSettings } from '../player-settings.js'
 import { createOrUpdateVideoPlaylist } from '../playlists/index.js'
 import { forwardVideoRelatedActivity } from '../send/shared/send-utils.js'
-import { APVideoUpdater, canVideoBeFederated, getOrCreateAPVideo, maybeGetOrCreateAPVideo } from '../videos/index.js'
 import { checkUrlsSameHost, isLocalUrl } from '../url.js'
+import { APVideoUpdater, canVideoBeFederated, getOrCreateAPVideo, maybeGetOrCreateAPVideo } from '../videos/index.js'
+
+const logger = createLogger()
 
 async function processUpdateActivity (options: APProcessorOptions<ActivityUpdate<ActivityUpdateObject>>) {
   const { activity, byActor } = options
@@ -36,10 +38,10 @@ async function processUpdateActivity (options: APProcessorOptions<ActivityUpdate
   const objectType = object.type
 
   if (objectType === 'Video') {
-    return retryTransactionWrapper(processUpdateVideo, byActor, activity)
+    return retryTransactionWrapper(() => processUpdateVideo(byActor, activity as ActivityUpdate<VideoObject | string>))
   }
 
-  if (isActorTypeValid(objectType as ActivityPubActorType)) {
+  if (isActorTypeValid(objectType)) {
     // An actor can only update itself: the object id must be the actor that signed the activity
     const actorObjectId = getAPId(object as ActivityPubActor)
     if (actorObjectId !== byActor.url) {
@@ -47,23 +49,30 @@ async function processUpdateActivity (options: APProcessorOptions<ActivityUpdate
       return undefined
     }
 
-    // We need more attributes
-    const byActorFull = await ActorModel.loadByUrlAndPopulateAccountAndChannel(byActor.url)
-    return retryTransactionWrapper(processUpdateActor, byActorFull, object)
+    return runWithAPObjectLock(byActor.url, async () => {
+      // We need more attributes, loaded in the lock to update the latest state
+      const byActorFull = await ActorModel.loadByUrlAndPopulateAccountAndChannel(byActor.url)
+      return retryTransactionWrapper(() => processUpdateActor(byActorFull, object as ActivityPubActor))
+    })
   }
 
   if (objectType === 'CacheFile') {
     // We need more attributes
     const byActorFull = await ActorModel.loadByUrlAndPopulateAccountAndChannel(byActor.url)
-    return retryTransactionWrapper(processUpdateCacheFile, byActorFull, activity, object)
+
+    return runWithAPObjectLock(getAPId(object), () => {
+      return retryTransactionWrapper(() =>
+        processUpdateCacheFile(byActorFull, activity as ActivityUpdate<CacheFileObject | string>, object)
+      )
+    })
   }
 
   if (objectType === 'Playlist') {
-    return retryTransactionWrapper(processUpdatePlaylist, byActor, activity, object)
+    return retryTransactionWrapper(() => processUpdatePlaylist(byActor, activity as ActivityUpdate<PlaylistObject | string>, object))
   }
 
   if (objectType === 'PlayerSettings') {
-    return retryTransactionWrapper(processUpdatePlayerSettings, byActor, object)
+    return retryTransactionWrapper(() => processUpdatePlayerSettings(byActor, object))
   }
 
   return undefined
@@ -96,16 +105,23 @@ async function processUpdateVideo (byActor: MActorSignature, activity: ActivityU
     return undefined
   }
 
-  const { video, created } = await getOrCreateAPVideo({
+  // Only check the video exists: the full video is loaded in the lock
+  const { created } = await getOrCreateAPVideo({
     videoObject: videoObject.id,
     allowRefresh: false,
-    fetchType: 'full'
+    fetchType: 'unsafe-immutable-only'
   })
   // We did not have this video, it has been created so no need to update
   if (created) return
 
-  const updater = new APVideoUpdater(videoObject, video, byActor.url)
-  return updater.update(arrayify(activity.to))
+  return runWithAPObjectLock(videoObject.id, async () => {
+    // Reload the video in the lock, so we compare with and update its latest state
+    const video = await loadVideoByUrl(videoObject.id, 'full')
+    if (!video) return undefined
+
+    const updater = new APVideoUpdater(videoObject, video, byActor.url)
+    return updater.update({ overrideTo: arrayify(activity.to) })
+  })
 }
 
 async function processUpdateCacheFile (
@@ -127,11 +143,11 @@ async function processUpdateCacheFile (
     return
   }
 
-  await sequelizeTypescript.transaction(async t => {
-    await createOrUpdateCacheFile(cacheFileObject, video, byActor, t)
+  const redundancy = await runTransaction(t => {
+    return createOrUpdateCacheFile(cacheFileObject, video, byActor, t)
   })
 
-  if (video.isLocal()) {
+  if (redundancy && video.isLocal()) {
     // Don't resend the activity to the sender
     const exceptions = [ byActor ]
 

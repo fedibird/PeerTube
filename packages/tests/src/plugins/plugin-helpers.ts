@@ -1,21 +1,29 @@
 /* oxlint-disable @typescript-eslint/no-unused-expressions,@typescript-eslint/require-await */
 
-import { expect } from 'chai'
-import { pathExists } from 'fs-extra/esm'
-import { HttpStatusCode } from '@peertube/peertube-models'
+import { HttpStatusCode, LiveVideoError, VideoPrivacy } from '@peertube/peertube-models'
+import { areMockObjectStorageTestsDisabled } from '@peertube/peertube-node-utils'
 import {
   cleanupTests,
+  ConfigCommand,
   createMultipleServers,
+  createSingleServer,
   doubleFollow,
+  makeDeleteRequest,
   makeGetRequest,
   makePostBodyRequest,
   makeRawRequest,
+  ObjectStorageCommand,
   PeerTubeServer,
   PluginsCommand,
   setAccessTokensToServers,
+  setDefaultVideoChannel,
+  testFfmpegStreamError,
   waitJobs
 } from '@peertube/peertube-server-commands'
+import { MockSmtpServer } from '@tests/shared/mock-servers/mock-email.js'
 import { checkVideoFilesWereRemoved } from '@tests/shared/videos.js'
+import { expect } from 'chai'
+import { pathExists } from 'fs-extra/esm'
 
 function postCommand (server: PeerTubeServer, command: string, bodyArg?: object) {
   const body = { command }
@@ -32,10 +40,14 @@ function postCommand (server: PeerTubeServer, command: string, bodyArg?: object)
 describe('Test plugin helpers', function () {
   let servers: PeerTubeServer[]
 
+  const emails: object[] = []
+
   before(async function () {
     this.timeout(60000)
 
-    servers = await createMultipleServers(2)
+    const emailPort = await MockSmtpServer.Instance.collectEmails(emails)
+
+    servers = await createMultipleServers(2, ConfigCommand.getEmailOverrideConfig(emailPort))
     await setAccessTokensToServers(servers)
 
     await doubleFollow(servers[0], servers[1])
@@ -89,6 +101,10 @@ describe('Test plugin helpers', function () {
     it('Should get the server actor', async function () {
       await servers[0].servers.waitUntilLog('server actor name is peertube')
     })
+
+    it('Should get the process role', async function () {
+      await servers[0].servers.waitUntilLog('process role is primary')
+    })
   })
 
   describe('Socket', function () {
@@ -114,6 +130,59 @@ describe('Test plugin helpers', function () {
       })
 
       await servers[0].videos.remove({ id: res.uuid })
+    })
+  })
+
+  describe('Email', function () {
+    it('Should send an email', async function () {
+      await makePostBodyRequest({
+        url: servers[0].url,
+        path: '/plugins/test-four/router/send-email',
+        fields: {
+          to: 'plugin-email-recipient@example.com',
+          subject: 'Email sent by a plugin',
+          text: 'Hello from plugin four'
+        },
+        expectedStatus: HttpStatusCode.CREATED_201
+      })
+
+      await waitJobs(servers)
+
+      expect(emails).to.have.lengthOf(1)
+
+      const email = emails[0]
+      expect(email['to'][0]['address']).to.equal('plugin-email-recipient@example.com')
+      expect(email['subject']).to.contain('Email sent by a plugin')
+      expect(email['text']).to.contain('Hello from plugin four')
+
+      // No title provided, so the subject is used as the HTML heading
+      expect(email['html']).to.contain('Email sent by a plugin')
+    })
+
+    it('Should send an email with a custom title', async function () {
+      await makePostBodyRequest({
+        url: servers[0].url,
+        path: '/plugins/test-four/router/send-email',
+        fields: {
+          to: 'plugin-email-recipient@example.com',
+          subject: 'Email sent by a plugin',
+          title: 'Custom email title',
+          text: 'Hello from plugin four'
+        },
+        expectedStatus: HttpStatusCode.CREATED_201
+      })
+
+      await waitJobs(servers)
+
+      expect(emails).to.have.lengthOf(2)
+
+      const email = emails[1]
+      expect(email['to'][0]['address']).to.equal('plugin-email-recipient@example.com')
+      expect(email['subject']).to.contain('Email sent by a plugin')
+      expect(email['text']).to.contain('Hello from plugin four')
+
+      // The custom title is used as the HTML heading, not the subject
+      expect(email['html']).to.contain('Custom email title')
     })
   })
 
@@ -187,6 +256,35 @@ describe('Test plugin helpers', function () {
           expectedStatus: HttpStatusCode.NOT_FOUND_404
         })
       }
+    })
+
+    it('Should not remove the root user', async function () {
+      await makeDeleteRequest({
+        url: servers[0].url,
+        path: '/plugins/test-four/router/user/' + rootId,
+        expectedStatus: HttpStatusCode.BAD_REQUEST_400
+      })
+    })
+
+    it('Should remove a user', async function () {
+      const { id } = await servers[0].users.create({ username: 'user_to_remove', password: 'secret1234?' })
+
+      await makeDeleteRequest({
+        url: servers[0].url,
+        path: '/plugins/test-four/router/user/' + id,
+        expectedStatus: HttpStatusCode.NO_CONTENT_204
+      })
+
+      await servers[0].users.get({ userId: id, expectedStatus: HttpStatusCode.NOT_FOUND_404 })
+      await servers[0].accounts.get({ accountName: 'user_to_remove', expectedStatus: HttpStatusCode.NOT_FOUND_404 })
+    })
+
+    it('Should ignore removal of an unknown user', async function () {
+      await makeDeleteRequest({
+        url: servers[0].url,
+        path: '/plugins/test-four/router/user/42000',
+        expectedStatus: HttpStatusCode.NO_CONTENT_204
+      })
     })
   })
 
@@ -270,6 +368,15 @@ describe('Test plugin helpers', function () {
         expect(data).to.have.lengthOf(2)
       }
     })
+
+    it('Should have recorded moderation actions of the plugin in the audit log', async function () {
+      for (const entityType of [ 'server-block', 'account-block', 'video-block' ] as const) {
+        const logs = await servers[0].logs.waitAuditLogs({ search: 'plugin:peertube-plugin-test-four', entityType, total: 2 })
+
+        // Entries are inserted asynchronously, so their order is not guaranteed
+        expect(logs.map(l => l.action), entityType).to.have.members([ 'create', 'delete' ])
+      }
+    })
   })
 
   describe('Videos', function () {
@@ -333,6 +440,48 @@ describe('Test plugin helpers', function () {
       }
     })
 
+    it('Should provide a locked video file to the plugin (local storage)', async function () {
+      const { body: filesBody } = await makeGetRequest({
+        url: servers[0].url,
+        path: '/plugins/test-four/router/video-files/' + videoUUID,
+        expectedStatus: HttpStatusCode.OK_200
+      })
+
+      for (const file of [ ...filesBody.webVideo.videoFiles, ...filesBody.hls.videoFiles ]) {
+        const { body } = await makeGetRequest({
+          url: servers[0].url,
+          path: `/plugins/test-four/router/with-file/${videoUUID}/${file.id}`,
+          expectedStatus: HttpStatusCode.OK_200
+        })
+
+        expect(body.path).to.equal(file.path)
+        expect(body.streamsLength).to.equal(2)
+        expect(body.existsDuringCallback).to.be.true
+
+        // Local storage files are not cleaned up after the plugin used them
+        expect(body.existsAfterCallback).to.be.true
+        expect(await pathExists(body.path)).to.be.true
+      }
+    })
+
+    it('Should return 404 when the video file does not belong to the video', async function () {
+      const { uuid: otherUUID } = await servers[0].videos.quickUpload({ name: 'other video' })
+      await waitJobs(servers)
+
+      const { body: filesBody } = await makeGetRequest({
+        url: servers[0].url,
+        path: '/plugins/test-four/router/video-files/' + videoUUID,
+        expectedStatus: HttpStatusCode.OK_200
+      })
+      const fileId = filesBody.webVideo.videoFiles[0].id
+
+      await makeGetRequest({
+        url: servers[0].url,
+        path: `/plugins/test-four/router/with-file/${otherUUID}/${fileId}`,
+        expectedStatus: HttpStatusCode.NOT_FOUND_404
+      })
+    })
+
     it('Should probe a file', async function () {
       const { body } = await makeGetRequest({
         url: servers[0].url,
@@ -345,6 +494,36 @@ describe('Test plugin helpers', function () {
 
       expect(body.streams).to.be.an('array')
       expect(body.streams).to.have.lengthOf(2)
+    })
+
+    it('Should update a video', async function () {
+      const { uuid } = await servers[0].videos.quickUpload({
+        name: 'video to update',
+        privacy: VideoPrivacy.PRIVATE,
+        nsfw: false
+      })
+
+      await makePostBodyRequest({
+        url: servers[0].url,
+        path: '/plugins/test-four/router/update-video/' + uuid,
+        fields: {
+          name: 'video1 updated by plugin',
+          support: 'support text updated by plugin',
+          nsfw: true,
+          privacy: VideoPrivacy.PUBLIC
+        },
+        expectedStatus: HttpStatusCode.NO_CONTENT_204
+      })
+
+      await waitJobs(servers)
+
+      for (const server of servers) {
+        const video = await server.videos.get({ id: uuid })
+        expect(video.name).to.equal('video1 updated by plugin')
+        expect(video.support).to.equal('support text updated by plugin')
+        expect(video.privacy.id).to.equal(VideoPrivacy.PUBLIC)
+        expect(video.nsfw).to.be.true
+      }
     })
 
     it('Should remove a video after a view', async function () {
@@ -368,12 +547,109 @@ describe('Test plugin helpers', function () {
       await checkVideoFilesWereRemoved({ server: servers[0], video })
     })
 
+    it('Should have recorded video actions of the plugin in the audit log', async function () {
+      const logs = await servers[0].logs.waitAuditLogs({ search: 'plugin:peertube-plugin-test-four', entityType: 'video', total: 2 })
+
+      // Entries are inserted asynchronously, so their order is not guaranteed
+      expect(logs.map(l => l.action)).to.have.members([ 'update', 'delete' ])
+    })
+
     it('Should have fetched the video by URL', async function () {
       await servers[0].servers.waitUntilLog(`video from DB uuid is ${videoUUID}`)
     })
   })
 
+  describe('Live', function () {
+    before(async function () {
+      await setDefaultVideoChannel([ servers[0] ])
+      await servers[0].config.enableLive({ allowReplay: false, transcoding: false })
+    })
+
+    it('Should provide live segments to a plugin, that can blacklist the live', async function () {
+      this.timeout(120000)
+
+      const { video } = await servers[0].live.quickCreate({ name: 'live to blacklist by plugin', permanentLive: false, saveReplay: false })
+      const ffmpegCommand = await servers[0].live.sendRTMPStreamInVideo({ videoId: video.uuid })
+
+      await testFfmpegStreamError(ffmpegCommand, true)
+
+      await servers[0].servers.waitUntilLog(`of ${video.uuid} has a `)
+      await waitJobs(servers)
+
+      const { data } = await servers[0].blacklist.list()
+      const blacklist = data.find(b => b.video.uuid === video.uuid)
+
+      expect(blacklist).to.exist
+      expect(blacklist.reason).to.equal('forbidden live content')
+      expect(blacklist.unfederated).to.be.true
+
+      const session = await servers[0].live.findLatestSession({ videoId: video.uuid })
+      expect(session.error).to.equal(LiveVideoError.BLACKLISTED)
+    })
+  })
+
   after(async function () {
     await cleanupTests(servers)
+  })
+})
+
+describe('Test plugin helpers videos.withFile with object storage', function () {
+  if (areMockObjectStorageTestsDisabled()) return
+
+  let server: PeerTubeServer
+  let videoUUID: string
+
+  const objectStorage = new ObjectStorageCommand()
+
+  before(async function () {
+    this.timeout(240000)
+
+    await objectStorage.prepareDefaultMockBuckets()
+
+    server = await createSingleServer(1, objectStorage.getDefaultMockConfig())
+    await setAccessTokensToServers([ server ])
+
+    await server.plugins.install({ path: PluginsCommand.getPluginTestPath('-four') })
+
+    await server.config.enableTranscoding({ webVideo: true, hls: true, resolutions: 'max' })
+
+    const res = await server.videos.quickUpload({ name: 'video1' })
+    videoUUID = res.uuid
+
+    await waitJobs([ server ])
+  })
+
+  it('Should provide a locked video file to the plugin, cleaning it up afterwards', async function () {
+    const { body: filesBody } = await makeGetRequest({
+      url: server.url,
+      path: '/plugins/test-four/router/video-files/' + videoUUID,
+      expectedStatus: HttpStatusCode.OK_200
+    })
+
+    // Object storage files do not have a local FS path
+    expect(filesBody.webVideo.videoFiles[0].path).to.be.null
+    expect(filesBody.hls.videoFiles[0].path).to.be.null
+
+    for (const file of [ ...filesBody.webVideo.videoFiles, ...filesBody.hls.videoFiles ]) {
+      const { body } = await makeGetRequest({
+        url: server.url,
+        path: `/plugins/test-four/router/with-file/${videoUUID}/${file.id}`,
+        expectedStatus: HttpStatusCode.OK_200
+      })
+
+      expect(body.path).to.be.a('string')
+      expect(body.streamsLength).to.equal(2)
+      expect(body.existsDuringCallback).to.be.true
+
+      // The file was downloaded from object storage to a tmp destination that must be cleaned up afterwards
+      expect(body.existsAfterCallback).to.be.false
+      expect(await pathExists(body.path)).to.be.false
+    }
+  })
+
+  after(async function () {
+    await objectStorage.cleanupMock()
+
+    await cleanupTests([ server ])
   })
 })

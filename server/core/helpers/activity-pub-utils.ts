@@ -2,10 +2,12 @@ import { arrayify } from '@peertube/peertube-core-utils'
 import { ContextType } from '@peertube/peertube-models'
 import { ACTIVITY_PUB, REMOTE_SCHEME } from '@server/initializers/constants.js'
 import { isArray } from './custom-validators/misc.js'
-import { logger } from './logger.js'
+import { createLogger } from './logger.js'
 import { buildDigest } from './peertube-crypto.js'
 import type { signJsonLDObject } from './peertube-jsonld.js'
 import { doJSONRequest } from './requests.js'
+
+const logger = createLogger()
 
 export type ContextFilter = <T>(arg: T) => Promise<T>
 
@@ -67,6 +69,25 @@ export function hasAPPublic (collection: string[] | string) {
   return arrayify(collection).some(f => f === 'as:Public' || f === publicValue)
 }
 
+export function isActivityPubContentType (contentType: string) {
+  if (!contentType || typeof contentType !== 'string') return false
+
+  const [ mimeType, ...params ] = contentType.split(';').map(p => p.trim())
+
+  if (mimeType.toLowerCase() === 'application/activity+json') return true
+  if (mimeType.toLowerCase() !== 'application/ld+json') return false
+
+  // Generic JSON-LD type: require the ActivityStreams profile
+  return params.some(param => {
+    const index = param.indexOf('=')
+    if (index === -1 || param.slice(0, index).trim().toLowerCase() !== 'profile') return false
+
+    const profiles = param.slice(index + 1).trim().replace(/^"(.*)"$/, '$1')
+
+    return profiles.split(/\s+/).includes('https://www.w3.org/ns/activitystreams')
+  })
+}
+
 // ---------------------------------------------------------------------------
 // Private
 // ---------------------------------------------------------------------------
@@ -115,7 +136,7 @@ const contextStore: { [id in ContextType]: (string | { [id: string]: string })[]
       '@id': 'pt:tileHeight'
     },
     tileDuration: {
-      '@type': 'sc:Number',
+      '@type': 'sc:Duration',
       '@id': 'pt:tileDuration'
     },
     aspectRatio: {
@@ -165,6 +186,21 @@ const contextStore: { [id in ContextType]: (string | { [id: string]: string })[]
     commentsPolicy: {
       '@type': 'sc:Number',
       '@id': 'pt:commentsPolicy'
+    },
+
+    recommendationScope: {
+      '@type': 'sc:Number',
+      '@id': 'pt:recommendationScope'
+    },
+
+    aiUsage: {
+      '@type': 'sc:Number',
+      '@id': 'pt:aiUsage'
+    },
+
+    commercialContent: {
+      '@type': 'sc:Number',
+      '@id': 'pt:commercialContent'
     },
 
     downloadEnabled: {
@@ -259,7 +295,9 @@ const contextStore: { [id in ContextType]: (string | { [id: string]: string })[]
 
     toot: 'http://joinmastodon.org/ns#',
     indexable: 'toot:indexable',
-    discoverable: 'toot:discoverable'
+    discoverable: 'toot:discoverable',
+
+    email: 'sc:email'
   }),
 
   WatchAction: buildContext({

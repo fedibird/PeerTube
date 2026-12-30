@@ -1,18 +1,20 @@
 import { ViewportScroller } from '@angular/common'
 import { HttpErrorResponse } from '@angular/common/http'
-import { AfterViewChecked, Component, OnInit, inject } from '@angular/core'
-import { AuthService, Notifier, User, UserService } from '@app/core'
+import { AfterViewChecked, ChangeDetectionStrategy, Component, OnInit, inject } from '@angular/core'
+import { AuthService, Notifier, ServerService, User, UserService } from '@app/core'
 import { genericUploadErrorHandler } from '@app/helpers'
 import { shallowCopy } from '@peertube/peertube-core-utils'
 import { ActorAvatarEditComponent } from '../../shared/shared-actor-image-edit/actor-avatar-edit.component'
 import { UserQuotaComponent } from '../../shared/shared-main/users/user-quota.component'
 import { UserInterfaceSettingsComponent } from '../../shared/shared-user-settings/user-interface-settings.component'
-import { UserVideoSettingsComponent } from '../../shared/shared-user-settings/user-video-settings.component'
+import { UserContentPreferencesComponent } from '../../shared/shared-user-settings/user-content-preferences.component'
+import { UserPlayerSettingsComponent } from '../../shared/shared-user-settings/user-player-settings.component'
+import { UserSensitiveContentSettingsComponent } from '../../shared/shared-user-settings/user-sensitive-content-settings.component'
+import { UserAIContentSettingsComponent } from '../../shared/shared-user-settings/user-ai-content-settings.component'
 import { AccountTokenSessionsComponent } from '../../shared/shared-users/account-token-sessions.component'
 import { MyAccountChangeEmailComponent } from './my-account-change-email/my-account-change-email.component'
 import { MyAccountChangePasswordComponent } from './my-account-change-password/my-account-change-password.component'
 import { MyAccountDangerZoneComponent } from './my-account-danger-zone/my-account-danger-zone.component'
-import { MyAccountEmailPreferencesComponent } from './my-account-email-preferences/my-account-email-preferences.component'
 import {
   MyAccountNotificationPreferencesComponent
 } from './my-account-notification-preferences/my-account-notification-preferences.component'
@@ -23,16 +25,19 @@ import { MyAccountTwoFactorButtonComponent } from './my-account-two-factor/my-ac
   selector: 'my-account-settings',
   templateUrl: './my-account-settings.component.html',
   styleUrls: [ './my-account-settings.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     ActorAvatarEditComponent,
     UserQuotaComponent,
     MyAccountProfileComponent,
     UserInterfaceSettingsComponent,
-    UserVideoSettingsComponent,
+    UserSensitiveContentSettingsComponent,
+    UserAIContentSettingsComponent,
+    UserContentPreferencesComponent,
+    UserPlayerSettingsComponent,
     MyAccountNotificationPreferencesComponent,
     MyAccountChangePasswordComponent,
     MyAccountTwoFactorButtonComponent,
-    MyAccountEmailPreferencesComponent,
     MyAccountChangeEmailComponent,
     MyAccountDangerZoneComponent,
     AccountTokenSessionsComponent
@@ -42,6 +47,7 @@ export class MyAccountSettingsComponent implements OnInit, AfterViewChecked {
   private viewportScroller = inject(ViewportScroller)
   private userService = inject(UserService)
   private authService = inject(AuthService)
+  private serverService = inject(ServerService)
   private notifier = inject(Notifier)
 
   user: User
@@ -54,6 +60,13 @@ export class MyAccountSettingsComponent implements OnInit, AfterViewChecked {
 
   ngOnInit () {
     this.user = this.authService.getUser()
+  }
+
+  canManageTwoFactor () {
+    if (this.user.pluginAuth === null) return true
+
+    // 2FA is only supported by id and password auth plugins
+    return this.serverService.getHTMLConfig().plugin.registeredIdAndPassAuths.some(a => a.npmName === this.user.pluginAuth)
   }
 
   ngAfterViewChecked () {

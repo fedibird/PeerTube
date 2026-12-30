@@ -3,6 +3,7 @@ import { VideoChannelModel } from '../../../models/video/video-channel.js'
 import {
   MAccountAPI,
   MAccountActor,
+  MAccountAudience,
   MAccountDefault,
   MAccountFormattable,
   MAccountId,
@@ -69,6 +70,9 @@ export type MChannelActor =
 
 export type MChannelUrl = Use<'Actor', MActorUrl>
 export type MChannelAudience = Use<'Actor', MActorAudience>
+export type MChannelAccountAudience =
+  & MChannelAudience
+  & Use<'Account', MAccountAudience>
 
 // Default scope
 export type MChannelDefault =
@@ -162,11 +166,11 @@ export type MChannelAccountSummaryFormattable =
 
 export type MChannelFormattable =
   & FunctionProperties<MChannel>
-  & Pick<MChannel, 'id' | 'name' | 'description' | 'createdAt' | 'updatedAt' | 'support' | 'accountId'>
+  & Pick<MChannel, 'id' | 'name' | 'description' | 'createdAt' | 'updatedAt' | 'support' | 'accountId' | 'publicEmail'>
   & Use<'Actor', MActorFormattable>
   & PickWithOpt<VideoChannelModel, 'Account', MAccountFormattable>
 
 export type MChannelAP =
-  & Pick<MChannel, 'id' | 'name' | 'description' | 'support' | 'getClientUrl'>
+  & Pick<MChannel, 'id' | 'name' | 'description' | 'support' | 'getClientUrl' | 'publicEmail'>
   & Use<'Actor', MActorAPChannel>
   & Use<'Account', MAccountUrl>

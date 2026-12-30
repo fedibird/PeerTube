@@ -1,7 +1,7 @@
-import { HttpStatusCode, VideoChannelActivityAction, VideoChannelSyncState } from '@peertube/peertube-models'
-import { auditLoggerFactory, getAuditIdFromRes, VideoChannelSyncAuditView } from '@server/helpers/audit-logger.js'
-import { logger } from '@server/helpers/logger.js'
-import { sequelizeTypescript } from '@server/initializers/database.js'
+import { HttpStatusCode, VideoChannelActivityAction, StreamSyncState } from '@peertube/peertube-models'
+import { auditLog, buildChannelSyncAuditEntity, getAuditActorFromRes } from '@server/lib/audit-log/index.js'
+import { createLogger } from '@server/helpers/logger.js'
+import { runTransaction } from '@server/helpers/database-utils.js'
 import {
   apiRateLimiter,
   asyncMiddleware,
@@ -16,8 +16,9 @@ import { VideoChannelSyncModel } from '@server/models/video/video-channel-sync.j
 import { MChannelSyncFormattable } from '@server/types/models/index.js'
 import express from 'express'
 
+const logger = createLogger()
+
 const videoChannelSyncRouter = express.Router()
-const auditLogger = auditLoggerFactory('channel-syncs')
 
 videoChannelSyncRouter.use(apiRateLimiter)
 
@@ -44,10 +45,11 @@ async function createVideoChannelSync (req: express.Request, res: express.Respon
   const syncCreated: MChannelSyncFormattable = new VideoChannelSyncModel({
     externalChannelUrl: req.body.externalChannelUrl,
     videoChannelId: req.body.videoChannelId,
-    state: VideoChannelSyncState.WAITING_FIRST_RUN
+    videoPrivacy: req.body.videoPrivacy,
+    state: StreamSyncState.WAITING_FIRST_RUN
   })
 
-  await sequelizeTypescript.transaction(async transaction => {
+  await runTransaction(async transaction => {
     await syncCreated.save({ transaction })
     syncCreated.VideoChannel = res.locals.videoChannel
 
@@ -60,7 +62,7 @@ async function createVideoChannelSync (req: express.Request, res: express.Respon
     })
   })
 
-  auditLogger.create(getAuditIdFromRes(res), new VideoChannelSyncAuditView(syncCreated.toFormattedJSON()))
+  auditLog.create(getAuditActorFromRes(res), () => buildChannelSyncAuditEntity(syncCreated.toFormattedJSON()))
 
   logger.info(
     'Video synchronization for channel "%s" with external channel "%s" created.',
@@ -76,7 +78,7 @@ async function createVideoChannelSync (req: express.Request, res: express.Respon
 async function removeVideoChannelSync (req: express.Request, res: express.Response) {
   const syncInstance = res.locals.videoChannelSync
 
-  await sequelizeTypescript.transaction(async transaction => {
+  await runTransaction(async transaction => {
     await syncInstance.destroy({ transaction })
 
     await VideoChannelActivityModel.addChannelSyncActivity({
@@ -88,7 +90,7 @@ async function removeVideoChannelSync (req: express.Request, res: express.Respon
     })
   })
 
-  auditLogger.delete(getAuditIdFromRes(res), new VideoChannelSyncAuditView(syncInstance.toFormattedJSON()))
+  auditLog.delete(getAuditActorFromRes(res), () => buildChannelSyncAuditEntity(syncInstance.toFormattedJSON()))
 
   logger.info(
     'Video synchronization for channel "%s" with external channel "%s" deleted.',

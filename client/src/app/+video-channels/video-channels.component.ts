@@ -1,5 +1,5 @@
 import { NgClass, NgTemplateOutlet } from '@angular/common'
-import { Component, OnDestroy, OnInit, inject, viewChild } from '@angular/core'
+import { ChangeDetectionStrategy, Component, OnDestroy, OnInit, inject, viewChild } from '@angular/core'
 import { ActivatedRoute, RouterLink, RouterOutlet } from '@angular/router'
 import { AuthService, Hotkey, HotkeysService, MarkdownService, MetaService, RestExtractor, ScreenService, ServerService } from '@app/core'
 import { getOriginUrl } from '@app/helpers'
@@ -19,10 +19,12 @@ import { ActorAvatarComponent } from '../shared/shared-actor-image/actor-avatar.
 import { GlobalIconComponent } from '../shared/shared-icons/global-icon.component'
 import { CopyButtonComponent } from '../shared/shared-main/buttons/copy-button.component'
 import { AccountBlockBadgesComponent } from '../shared/shared-moderation/account-block-badges.component'
+import { DisplayHandlePipe } from '@app/shared/shared-main/common/display-handle.pipe'
 
 @Component({
   templateUrl: './video-channels.component.html',
   styleUrls: [ './video-channels.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     RouterLink,
     SubscribeButtonComponent,
@@ -34,7 +36,8 @@ import { AccountBlockBadgesComponent } from '../shared/shared-moderation/account
     NgClass,
     HorizontalMenuComponent,
     RouterOutlet,
-    SupportModalComponent
+    SupportModalComponent,
+    DisplayHandlePipe
   ]
 })
 export class VideoChannelsComponent implements OnInit, OnDestroy {
@@ -90,7 +93,9 @@ export class VideoChannelsComponent implements OnInit, OnDestroy {
             titles: {
               instanceVideosFeed: `${instanceName} - Videos feed`,
               channelVideosFeed: `${videoChannel.displayName} - Videos feed`,
-              channelPodcastFeed: `${videoChannel.displayName} - Podcast feed`
+              channelPodcastFeed: `${videoChannel.displayName} - Podcast feed`,
+              channelPodcastAudioFeed: `${videoChannel.displayName} - Apple Podcast audio feed`,
+              channelPodcastVideoFeed: `${videoChannel.displayName} - Apple Podcast video feed`
             }
           })
         )

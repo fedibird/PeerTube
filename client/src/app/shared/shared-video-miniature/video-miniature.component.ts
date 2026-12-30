@@ -11,10 +11,13 @@ import {
   numberAttribute,
   output
 } from '@angular/core'
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop'
 import { AuthService, ScreenService, ServerService, User } from '@app/core'
 import { NgbTooltipModule } from '@ng-bootstrap/ng-bootstrap'
 import { HTMLServerConfig, VideoPlaylistType, VideoPrivacy } from '@peertube/peertube-models'
 import { first, switchMap } from 'rxjs/operators'
+import { VideoAIUsageBadgeComponent } from '../shared-main/video/video-ai-usage-badge.component'
+import { VideoCaptionsBadgeComponent } from '../shared-main/video/video-captions-badge.component'
 import { LinkType } from '../../../types/link.type'
 import { ActorAvatarComponent } from '../shared-actor-image/actor-avatar.component'
 import { ActorHostComponent } from '../shared-actor/actor-host.component'
@@ -27,7 +30,6 @@ import { VideoThumbnailComponent } from '../shared-thumbnail/video-thumbnail.com
 import { VideoPlaylistService } from '../shared-video-playlist/video-playlist.service'
 import { VideoViewsCounterComponent } from '../shared-video/video-views-counter.component'
 import { VideoActionsDisplayType, VideoActionsDropdownComponent } from './video-actions-dropdown.component'
-import { takeUntilDestroyed } from '@angular/core/rxjs-interop'
 
 export type MiniatureDisplayOptions = {
   date?: boolean
@@ -55,7 +57,9 @@ export type MiniatureDisplayOptions = {
     ActorHostComponent,
     GlobalIconComponent,
     NgbTooltipModule,
-    NgTemplateOutlet
+    NgTemplateOutlet,
+    VideoAIUsageBadgeComponent,
+    VideoCaptionsBadgeComponent
   ]
 })
 export class VideoMiniatureComponent implements OnInit {
@@ -98,6 +102,10 @@ export class VideoMiniatureComponent implements OnInit {
   readonly displayAsRow = input(false, { transform: booleanAttribute })
 
   readonly videoLinkType = input<LinkType>('internal')
+
+  // Level of the video title in the page heading hierarchy (renders role="heading" + aria-level instead of a real h1-h6 tag,
+  // since the miniature can be reused at different nesting depths depending on the page)
+  readonly headingLevel = input<number>(undefined)
 
   readonly videoBlocked = output()
   readonly videoUnblocked = output()
@@ -233,8 +241,21 @@ export class VideoMiniatureComponent implements OnInit {
     return this.video().privacy.id === VideoPrivacy.PASSWORD_PROTECTED
   }
 
-  getAriaLabel () {
+  // The owner link always targets the channel page, even when we display the account name (see buildOwnerLink)
+  getOwnerLinkTitle () {
+    const owner = this.displayOwnerAccount()
+      ? this.authorAccount
+      : this.authorChannel
+
+    return $localize`Go to the channel page of ${owner}`
+  }
+
+  getVideoAriaLabel () {
     return $localize`Watch video ${this.video().name}`
+  }
+
+  getVideoActionsLabel () {
+    return $localize`Open actions of video ${this.video().name}`
   }
 
   loadActions () {
@@ -274,27 +295,31 @@ export class VideoMiniatureComponent implements OnInit {
   }
 
   addToWatchLater () {
-    const body = { videoId: this.video().id }
+    const body = { video: this.video() }
 
     this.videoPlaylistService.addVideoInPlaylist(this.watchLaterPlaylist.id, body)
       .subscribe(
-        res => {
+        ([ res ]) => {
           this.watchLaterPlaylist.playlistElementId = res.videoPlaylistElement.id
         }
       )
   }
 
   removeFromWatchLater () {
-    this.videoPlaylistService.removeVideoFromPlaylist(
-      this.watchLaterPlaylist.id,
-      this.watchLaterPlaylist.playlistElementId,
-      this.video().id
-    )
-      .subscribe(
-        _ => {
-          // empty
+    this.videoPlaylistService.removeElementsFromPlaylist({
+      playlistId: this.watchLaterPlaylist.id,
+
+      elements: [
+        {
+          playlistElementId: this.watchLaterPlaylist.playlistElementId,
+          videoId: this.video().id
         }
-      )
+      ]
+    }).subscribe(
+      _ => {
+        // empty
+      }
+    )
   }
 
   isWatchLaterPlaylistDisplayed () {
@@ -337,9 +362,9 @@ export class VideoMiniatureComponent implements OnInit {
 
     this.authService.userInformationLoaded
       .pipe(
+        takeUntilDestroyed(this.destroyRef),
         first(),
-        switchMap(() => this.videoPlaylistService.listenToVideoPlaylistChange(this.video().id)),
-        takeUntilDestroyed(this.destroyRef)
+        switchMap(() => this.videoPlaylistService.listenToVideoPlaylistChange(this.video().id))
       ).subscribe(existResult => {
         const watchLaterPlaylist = this.authService.getUser().specialPlaylists.find(p => p.type === VideoPlaylistType.WATCH_LATER)
         const existsInWatchLater = existResult.find(r => r.playlistId === watchLaterPlaylist.id)

@@ -40,11 +40,11 @@ import {
   MAbuseUserFormattable,
   MUserAccountId
 } from '../../types/models/index.js'
-import { AccountModel, ScopeNames as AccountScopeNames, SummaryOptions as AccountSummaryOptions } from '../account/account.js'
+import { AccountModel, ScopeNames as AccountScopeNames } from '../account/account.js'
 import { SequelizeModel, getSort, parseAggregateResult, throwIfNotValid } from '../shared/index.js'
 import { ThumbnailModel, thumbnailAPIAttributes } from '../video/thumbnail.js'
 import { VideoBlacklistModel } from '../video/video-blacklist.js'
-import { SummaryOptions as ChannelSummaryOptions, VideoChannelModel, ScopeNames as VideoChannelScopeNames } from '../video/video-channel.js'
+import { VideoChannelModel, ScopeNames as VideoChannelScopeNames } from '../video/video-channel.js'
 import { ScopeNames as CommentScopeNames, VideoCommentModel } from '../video/video-comment.js'
 import { VideoModel, ScopeNames as VideoScopeNames } from '../video/video.js'
 import { BuildAbusesQueryOptions, buildAbuseListQuery } from './sql/abuse-query-builder.js'
@@ -84,12 +84,14 @@ export enum ScopeNames {
           ],
           [
             // we don't care about this count for deleted videos, so there are not included
+            // Only number the reports of the abuse video: computing the window on the whole table is very slow
             literal(
               '(' +
                 'SELECT t.nth ' +
                 'FROM ( ' +
-                'SELECT id, "abuseId", row_number() OVER (PARTITION BY "videoId" ORDER BY "createdAt") AS nth ' +
+                'SELECT id, "abuseId", row_number() OVER (ORDER BY "createdAt") AS nth ' +
                 'FROM "videoAbuse" ' +
+                'WHERE "videoId" = (SELECT "videoId" FROM "videoAbuse" WHERE "abuseId" = "AbuseModel"."id") ' +
                 ') t ' +
                 'WHERE t."abuseId" = "AbuseModel"."id" ' +
                 ')'
@@ -123,7 +125,7 @@ export enum ScopeNames {
           model: AccountModel.scope({
             method: [
               AccountScopeNames.SUMMARY,
-              { actorRequired: false } as AccountSummaryOptions
+              { actorRequired: false }
             ]
           }),
           as: 'ReporterAccount'
@@ -132,7 +134,7 @@ export enum ScopeNames {
           model: AccountModel.scope({
             method: [
               AccountScopeNames.SUMMARY,
-              { actorRequired: false } as AccountSummaryOptions
+              { actorRequired: false }
             ]
           }),
           as: 'FlaggedAccount'
@@ -166,7 +168,7 @@ export enum ScopeNames {
                   model: VideoChannelModel.scope({
                     method: [
                       VideoChannelScopeNames.SUMMARY,
-                      { withAccount: false, actorRequired: false } as ChannelSummaryOptions
+                      { withAccount: false, actorRequired: false }
                     ]
                   }),
                   required: false
@@ -606,7 +608,7 @@ export class AbuseModel extends SequelizeModel<AbuseModel> {
     const endAt = this.VideoAbuse?.endAt
 
     return {
-      type: 'Flag' as 'Flag',
+      type: 'Flag',
       content: this.reason,
       mediaType: 'text/markdown',
       object,

@@ -358,18 +358,36 @@ describe('Test users', function () {
       expect(user.noAccountSetupWarningModal).to.be.true
     })
 
-    it('Should be able to update my languages', async function () {
+    it('Should be able to update my languages, categories and live filter', async function () {
       await server.users.updateMe({
         token: userToken,
         language: 'fr',
-        videoLanguages: [ 'fr', 'en' ]
+        videoLanguages: [ 'fr', 'en' ],
+        videoCategories: [ 13, 15 ],
+        videoLive: 'false'
       })
 
       {
         const user = await server.users.getMyInfo({ token: userToken })
         expect(user.language).to.equal('fr')
         expect(user.videoLanguages).to.deep.equal([ 'fr', 'en' ])
+        expect(user.videoCategories).to.deep.equal([ 13, 15 ])
+        expect(user.videoLive).to.equal('false')
       }
+    })
+
+    it('Should be able to reset my video languages and categories', async function () {
+      await server.users.updateMe({
+        token: userToken,
+        videoLanguages: null,
+        videoCategories: null,
+        videoLive: 'both'
+      })
+
+      const user = await server.users.getMyInfo({ token: userToken })
+      expect(user.videoLanguages).to.be.null
+      expect(user.videoCategories).to.be.null
+      expect(user.videoLive).to.equal('both')
     })
   })
 
@@ -548,10 +566,15 @@ describe('Test users', function () {
 
     it('Should report correct abuses counts', async function () {
       const reason = 'my super bad reason'
-      await server.abuses.report({ token: user17AccessToken, videoId, reason })
+      // root does not own this video (user17 does), so root can report it and it counts as an incrimination against user17
+      await server.abuses.report({ videoId, reason })
 
       const body1 = await server.abuses.getAdminList()
       const abuseId = body1.data[0].id
+
+      // user17 reports something it does not own to increase its abusesCreatedCount
+      const rootAccount = await server.accounts.get({ accountName: 'root' })
+      await server.abuses.report({ token: user17AccessToken, accountId: rootAccount.id, reason: 'another reason' })
 
       const user2 = await server.users.get({ userId: user17Id, withStats: true })
       expect(user2.abusesCount).to.equal(1) // number of incriminations

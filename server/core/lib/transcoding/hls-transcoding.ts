@@ -1,10 +1,11 @@
 import { pick } from '@peertube/peertube-core-utils'
 import { canCopyForHLS, getVideoStreamDuration, HLSFromTSTranscodeOptions, HLSTranscodeOptions } from '@peertube/peertube-ffmpeg'
-import { retryTransactionWrapper } from '@server/helpers/database-utils.js'
+import { FileStorage } from '@peertube/peertube-models'
+import { retryTransactionWrapper, runTransaction } from '@server/helpers/database-utils.js'
 import { deleteFileAndCatch } from '@server/helpers/fs.js'
-import { sequelizeTypescript } from '@server/initializers/database.js'
-import { createTorrentAndSetInfoHash } from '@server/lib/webtorrent.js'
-import { MVideo } from '@server/types/models/index.js'
+import { createTorrentForFileFromPath } from '@server/lib/webtorrent.js'
+import { VideoInfohashModel } from '@server/models/video/video-infohash.js'
+import { MStreamingPlaylist, MVideo, MVideoFile } from '@server/types/models/index.js'
 import { MutexInterface } from 'async-mutex'
 import { Job } from 'bullmq'
 import { ensureDir, move } from 'fs-extra/esm'
@@ -12,12 +13,14 @@ import { join } from 'path'
 import { CONFIG } from '../../initializers/config.js'
 import { VideoFileModel } from '../../models/video/video-file.js'
 import { VideoStreamingPlaylistModel } from '../../models/video/video-streaming-playlist.js'
-import { renameVideoFileInPlaylist, updateM3U8AndShaPlaylist } from '../hls.js'
+import { renameVideoFileInPlaylist, updateM3U8AndShaPlaylistUnderLock } from '../hls.js'
+import { storeHLSFileFromPath } from '../object-storage/videos.js'
 import { generateHLSVideoFilename, getHLSResolutionPlaylistFilename } from '../paths.js'
-import { createAllCaptionPlaylistsOnFSIfNeeded } from '../video-captions.js'
+import { createAllCaptionPlaylistsIfNeeded } from '../video-captions.js'
 import { buildNewFile } from '../video-file.js'
 import { VideoPathManager } from '../video-path-manager.js'
 import { buildFFmpegVOD } from './shared/index.js'
+import { doesReEncodeKeepsStereo3D } from './transcoding-quick-transcode.js'
 
 // Concat TS segments from a live video to a fragmented mp4 HLS playlist
 export async function generateHlsPlaylistResolutionFromTS (options: {
@@ -30,7 +33,7 @@ export async function generateHlsPlaylistResolutionFromTS (options: {
   preventInputFileLocking?: boolean
 }) {
   return generateHlsPlaylistCommon({
-    type: 'hls-from-ts' as 'hls-from-ts',
+    type: 'hls-from-ts',
 
     videoInputPath: options.concatenatedTsFilePath,
 
@@ -49,10 +52,12 @@ export function generateHlsPlaylistResolution (options: {
   fps: number
   inputFileMutexReleaser: MutexInterface.Releaser
   separatedAudio: boolean
-  job?: Job
+
+  job: Job
+  abortSignal: AbortSignal
 }) {
   return generateHlsPlaylistCommon({
-    type: 'hls' as 'hls',
+    type: 'hls',
 
     ...pick(options, [
       'videoInputPath',
@@ -62,11 +67,13 @@ export function generateHlsPlaylistResolution (options: {
       'fps',
       'separatedAudio',
       'inputFileMutexReleaser',
-      'job'
+      'job',
+      'abortSignal'
     ])
   })
 }
 
+// Consumes videoOutputPath and m3u8OutputPath: they are moved or deleted
 export async function onHLSVideoFileTranscoding (options: {
   video: MVideo
   videoOutputPath: string
@@ -77,12 +84,12 @@ export async function onHLSVideoFileTranscoding (options: {
 
   // Create or update the playlist
   const { playlist, generated: playlistGenerated } = await retryTransactionWrapper(() => {
-    return sequelizeTypescript.transaction(async transaction => {
+    return runTransaction(async transaction => {
       return VideoStreamingPlaylistModel.loadOrGenerate(video, transaction)
     })
   })
 
-  const newVideoFile = await buildNewFile({ mode: 'hls', path: videoOutputPath })
+  const newVideoFile = await buildNewFile({ mode: 'hls', input: { path: videoOutputPath } })
   newVideoFile.videoStreamingPlaylistId = playlist.id
 
   const mutexReleaser = preventInputFileLocking === true
@@ -91,29 +98,29 @@ export async function onHLSVideoFileTranscoding (options: {
 
   try {
     await video.reload()
+    // A move job may have changed its storage while we were waiting for the lock
+    await playlist.reload()
+    playlist.Video = video
 
-    const videoFilePath = VideoPathManager.Instance.getFSVideoFileOutputPath(playlist, newVideoFile)
-    await ensureDir(VideoPathManager.Instance.getFSHLSOutputPath(video))
+    newVideoFile.storage = playlist.storage
 
-    // Move playlist file
-    const resolutionPlaylistPath = VideoPathManager.Instance.getFSHLSOutputPath(
+    const { videoPath, resolutionPlaylistPath } = await storeNewHLSFiles({
       video,
-      getHLSResolutionPlaylistFilename(newVideoFile.filename)
-    )
-    await move(m3u8OutputPath, resolutionPlaylistPath, { overwrite: true })
-
-    // Move video file
-    await move(videoOutputPath, videoFilePath, { overwrite: true })
-
-    await renameVideoFileInPlaylist(resolutionPlaylistPath, newVideoFile.filename)
+      playlist,
+      videoFile: newVideoFile,
+      videoOutputPath,
+      m3u8OutputPath
+    })
 
     // Update video duration if it was not set (in case of a live for example)
     if (!video.duration) {
-      video.duration = await getVideoStreamDuration(videoFilePath)
+      video.duration = await getVideoStreamDuration(videoPath)
       await video.save()
     }
 
-    await createTorrentAndSetInfoHash(playlist, newVideoFile)
+    const { infoHash, torrentFilename, torrentStorage } = await createTorrentForFileFromPath(playlist, newVideoFile, videoPath)
+    newVideoFile.torrentFilename = torrentFilename
+    newVideoFile.torrentStorage = torrentStorage
 
     const oldFile = await VideoFileModel.loadHLSFile({
       playlistId: playlist.id,
@@ -126,23 +133,72 @@ export async function onHLSVideoFileTranscoding (options: {
       await oldFile.destroy()
     }
 
-    const savedVideoFile = await VideoFileModel.customUpsert(newVideoFile, 'streaming-playlist', undefined)
+    const savedVideoFile = await retryTransactionWrapper(() => {
+      return runTransaction(async t => {
+        const savedVideoFile = await VideoFileModel.customUpsert(newVideoFile, 'streaming-playlist', t) as MVideoFile
+
+        await VideoInfohashModel.replaceFileInfohash(savedVideoFile.id, infoHash, t)
+
+        return savedVideoFile
+      })
+    })
 
     if (playlistGenerated) {
-      await createAllCaptionPlaylistsOnFSIfNeeded(video)
+      await createAllCaptionPlaylistsIfNeeded(video)
     }
 
-    await updateM3U8AndShaPlaylist(video, playlist)
+    // The new file is still available locally: don't download it again to compute its segments hashes
+    await updateM3U8AndShaPlaylistUnderLock(video, playlist, {
+      [newVideoFile.filename]: { videoPath, resolutionPlaylistPath }
+    })
 
-    return { resolutionPlaylistPath, videoFile: savedVideoFile }
+    return { videoFile: savedVideoFile }
   } finally {
     if (mutexReleaser) mutexReleaser()
+
+    // Only remains when the files were uploaded in object storage
+    deleteFileAndCatch(videoOutputPath)
+    deleteFileAndCatch(m3u8OutputPath)
   }
 }
 
 // ---------------------------------------------------------------------------
 // Private
 // ---------------------------------------------------------------------------
+
+// Returns local paths of the stored files, available until the end of onHLSVideoFileTranscoding
+async function storeNewHLSFiles (options: {
+  video: MVideo
+  playlist: MStreamingPlaylist
+  videoFile: MVideoFile
+  videoOutputPath: string
+  m3u8OutputPath: string
+}) {
+  const { video, playlist, videoFile, videoOutputPath, m3u8OutputPath } = options
+
+  const resolutionPlaylistFilename = getHLSResolutionPlaylistFilename(videoFile.filename)
+
+  if (playlist.storage === FileStorage.OBJECT_STORAGE) {
+    await renameVideoFileInPlaylist(m3u8OutputPath, videoFile.filename)
+
+    await storeHLSFileFromPath(video, m3u8OutputPath, resolutionPlaylistFilename)
+    await storeHLSFileFromPath(video, videoOutputPath, videoFile.filename)
+
+    return { videoPath: videoOutputPath, resolutionPlaylistPath: m3u8OutputPath }
+  }
+
+  const videoFilePath = VideoPathManager.Instance.getFSVideoFileOutputPath(playlist.withVideo(video), videoFile)
+  await ensureDir(VideoPathManager.Instance.getFSHLSOutputPath(video))
+
+  const resolutionPlaylistPath = VideoPathManager.Instance.getFSHLSOutputPath(video, resolutionPlaylistFilename)
+
+  await move(m3u8OutputPath, resolutionPlaylistPath, { overwrite: true })
+  await move(videoOutputPath, videoFilePath, { overwrite: true })
+
+  await renameVideoFileInPlaylist(resolutionPlaylistPath, videoFile.filename)
+
+  return { videoPath: videoFilePath, resolutionPlaylistPath }
+}
 
 async function generateHlsPlaylistCommon (options: {
   type: 'hls' | 'hls-from-ts'
@@ -162,6 +218,7 @@ async function generateHlsPlaylistCommon (options: {
   isAAC?: boolean
 
   job?: Job
+  abortSignal?: AbortSignal
 }) {
   const {
     type,
@@ -174,7 +231,8 @@ async function generateHlsPlaylistCommon (options: {
     isAAC,
     job,
     inputFileMutexReleaser,
-    preventInputFileLocking
+    preventInputFileLocking,
+    abortSignal
   } = options
 
   const transcodeDirectory = CONFIG.STORAGE.TMP_DIR
@@ -199,7 +257,8 @@ async function generateHlsPlaylistCommon (options: {
     resolution,
     fps,
 
-    copyCodecs: !separatedAudioInputPath && await canCopyForHLS({ fps, resolution, path: videoInputPath }),
+    copyCodecs: !separatedAudioInputPath &&
+      await canCopyForHLS({ fps, resolution, path: videoInputPath, reEncodeKeepsStereo3D: doesReEncodeKeepsStereo3D() }),
 
     separatedAudio,
 
@@ -213,7 +272,7 @@ async function generateHlsPlaylistCommon (options: {
   }
 
   try {
-    await buildFFmpegVOD(job).transcode(transcodeOptions)
+    await buildFFmpegVOD({ job, abortSignal }).transcode(transcodeOptions)
 
     // Ensure the mutex is released if the ffmpeg command failed and did not release it
     if (inputFileMutexReleaser) inputFileMutexReleaser()

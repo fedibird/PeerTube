@@ -5,22 +5,31 @@ import {
   ActivityTrackerUrlObject,
   ActivityVideoFileMetadataUrlObject,
   LiveVideoLatencyMode,
+  VideoAIUsage,
   VideoCommentPolicy,
+  VideoCommercialContent,
   VideoObject,
+  VideoRecommendationScope,
   VideoState
 } from '@peertube/peertube-models'
-import { logger } from '@server/helpers/logger.js'
+import { peertubeTruncate } from '@peertube/peertube-node-utils'
+import { createLogger } from '@server/helpers/logger.js'
 import { spdxToPeertubeLicence } from '@server/helpers/video.js'
+import { getDurationFromActivityStream } from '@server/lib/activitypub/activity.js'
 import validator from 'validator'
-import { CONSTRAINTS_FIELDS, MIMETYPES } from '../../../initializers/constants.js'
-import { peertubeTruncate } from '../../core-utils.js'
+import { ACTIVITY_PUB, CONSTRAINTS_FIELDS, MIMETYPES } from '../../../initializers/constants.js'
 import { exists, isArray, isBooleanValid, isDateValid, isUUIDValid } from '../misc.js'
+import { isTrackerUrlValid } from '../urls.js'
+import { isVideoCaptionLanguageValid } from '../video-captions.js'
 import { isLiveDvrWindowValid, isLiveLatencyModeValid } from '../video-lives.js'
 import {
+  isVideoAIUsageValid,
   isVideoCommentsPolicyValid,
+  isVideoCommercialContentValid,
   isVideoDescriptionValid,
   isVideoDurationValid,
   isVideoNameValid,
+  isVideoRecommendationScopeValid,
   isVideoStateValid,
   isVideoTagValid,
   isVideoViewsValid
@@ -30,9 +39,11 @@ import {
   isActivityPubVideoDurationValid,
   isBaseActivityValid,
   setValidAttributedTo,
-  setValidRemoteIcon
+  setValidRemoteIcon,
+  setValidRemoteSupport
 } from './misc.js'
-import { getDurationFromActivityStream } from '@server/lib/activitypub/activity.js'
+
+const logger = createLogger()
 
 export function sanitizeAndCheckVideoTorrentUpdateActivity (activity: any) {
   return isBaseActivityValid(activity, 'Update') &&
@@ -50,10 +61,12 @@ export function sanitizeAndCheckVideoTorrentObject (video: VideoObject) {
   if (!setValidRemoteTags(video)) return fail('tags')
   if (!setValidRemoteVideoUrls(video)) return fail('urls')
   if (!setRemoteVideoContent(video)) return fail('content')
+  setValidRemoteSupport(video, CONSTRAINTS_FIELDS.VIDEOS.SUPPORT)
   if (!setValidAttributedTo(video)) return fail('attributedTo')
   if (!setValidRemoteCaptions(video)) return fail('captions')
   if (!setValidRemoteIcon(video) || video.icon.length === 0) return fail('icons')
   if (!setValidStoryboard(video)) return fail('preview (storyboard)')
+  setValidRemoteLiveSchedules(video)
   if (!setValidLicence(video)) return fail('licence')
 
   // Default attributes
@@ -73,6 +86,12 @@ export function sanitizeAndCheckVideoTorrentObject (video: VideoObject) {
   } else {
     video.commentsPolicy = VideoCommentPolicy.DISABLED
   }
+
+  // Use defaults values for remote instances that don't send these fields
+  if (!isVideoRecommendationScopeValid(video.recommendationScope)) video.recommendationScope = VideoRecommendationScope.ALL
+  // Remote platforms that don't send this field don't declare AI usage
+  if (!isVideoAIUsageValid(video.aiUsage)) video.aiUsage = VideoAIUsage.NOT_SPECIFIED
+  if (!isVideoCommercialContentValid(video.commercialContent)) video.commercialContent = VideoCommercialContent.NONE
 
   if (!isActivityPubUrlValid(video.id)) return fail('id')
   if (!isVideoNameValid(video.name)) return fail('name')
@@ -140,13 +159,14 @@ export function isRemoteVideoUrlValid (url: any) {
 export function isAPVideoFileUrlMetadataObject (url: any): url is ActivityVideoFileMetadataUrlObject {
   return url?.type === 'Link' &&
     url.mediaType === 'application/json' &&
-    isArray(url.rel) && url.rel.includes('metadata')
+    isArray(url.rel) && url.rel.includes('metadata') &&
+    isActivityPubUrlValid(url.href)
 }
 
 export function isAPVideoTrackerUrlObject (url: any): url is ActivityTrackerUrlObject {
   return isArray(url.rel) &&
     url.rel.includes('tracker') &&
-    isActivityPubUrlValid(url.href)
+    isTrackerUrlValid(url.href)
 }
 
 export function setAPCaptionUrlObject (url: any): url is ActivityCaptionUrlObject {
@@ -167,12 +187,35 @@ export function setAPCaptionUrlObject (url: any): url is ActivityCaptionUrlObjec
 function setValidRemoteTags (video: VideoObject) {
   if (Array.isArray(video.tag) === false) video.tag = []
 
+  if (video.tag.length > ACTIVITY_PUB.MAX_VIDEO_TAGS) {
+    logger.debug('Truncating remote video tag array from %d to %d entries.', video.tag.length, ACTIVITY_PUB.MAX_VIDEO_TAGS)
+
+    video.tag = video.tag.slice(0, ACTIVITY_PUB.MAX_VIDEO_TAGS)
+  }
+
   video.tag = video.tag.filter(t => {
     return (t.type === 'Hashtag' && isVideoTagValid(t.name)) ||
       (t.type === 'SensitiveTag' && !!t.name)
   })
 
   return true
+}
+
+function setValidRemoteLiveSchedules (video: VideoObject) {
+  if (!Array.isArray(video.schedules)) {
+    video.schedules = []
+    return
+  }
+
+  const max = CONSTRAINTS_FIELDS.VIDEO_LIVES.SCHEDULES.max
+
+  if (video.schedules.length > max) {
+    logger.debug('Truncating remote live schedules array from %d to %d entries.', video.schedules.length, max)
+
+    video.schedules = video.schedules.slice(0, max)
+  }
+
+  video.schedules = video.schedules.filter(s => typeof s?.startDate === 'string' && isDateValid(s.startDate))
 }
 
 function setValidRemoteCaptions (video: VideoObject) {
@@ -197,7 +240,7 @@ function setValidRemoteCaptions (video: VideoObject) {
       caption.url = arrayify(caption.url).filter(u => setAPCaptionUrlObject(u))
     }
 
-    return caption.url.length > 0 && isRemoteStringIdentifierValid(caption)
+    return caption.url.length > 0 && isRemoteStringIdentifierValid(caption) && isVideoCaptionLanguageValid(caption.identifier)
   })
 
   return true
@@ -218,7 +261,24 @@ function isRemoteVideoContentValid (mediaType: string, content: string) {
 function setValidRemoteVideoUrls (video: any) {
   if (Array.isArray(video.url) === false) return false
 
+  if (video.url.length > ACTIVITY_PUB.MAX_VIDEO_URLS) {
+    logger.debug('Truncating remote video url array from %d to %d entries.', video.url.length, ACTIVITY_PUB.MAX_VIDEO_URLS)
+
+    video.url = video.url.slice(0, ACTIVITY_PUB.MAX_VIDEO_URLS)
+  }
+
   video.url = video.url.filter(u => isRemoteVideoUrlValid(u))
+
+  // HLS playlist url objects carry their own nested `tag` array (video/torrent/magnet/metadata links + segment hashes)
+  for (const u of video.url) {
+    if (!Array.isArray(u.tag)) continue
+
+    if (u.tag.length > ACTIVITY_PUB.MAX_VIDEO_URLS) {
+      logger.debug('Truncating remote HLS playlist tag array from %d to %d entries.', u.tag.length, ACTIVITY_PUB.MAX_VIDEO_URLS)
+
+      u.tag = u.tag.slice(0, ACTIVITY_PUB.MAX_VIDEO_URLS)
+    }
+  }
 
   return true
 }

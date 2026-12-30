@@ -1,5 +1,5 @@
 import { forceNumber } from '@peertube/peertube-core-utils'
-import { FileStorageType, RunnerJobPayload, VideoImportStateType } from '@peertube/peertube-models'
+import { FileStorageType, RunnerJobPayload, VideoImportStateType, VideoState } from '@peertube/peertube-models'
 import { PeerTubeServer } from '@peertube/peertube-server-commands'
 import { QueryTypes, Sequelize } from 'sequelize'
 
@@ -24,9 +24,82 @@ export class SQLCommand {
     return parseInt(total, 10)
   }
 
+  async getVideoField (uuid: string, field: string) {
+    const rows = await this.selectQuery<{ value: any }>(
+      `SELECT ${this.escapeColumnName(field)} AS value FROM "video" WHERE uuid = :uuid`,
+      { uuid }
+    )
+
+    return rows[0]?.value
+  }
+
   async getInternalFileUrl (fileId: number) {
     return this.selectQuery<{ fileUrl: string }>(`SELECT "fileUrl" FROM "videoFile" WHERE id = :fileId`, { fileId })
       .then(rows => rows[0].fileUrl)
+  }
+
+  async countActorsByUrl (url: string) {
+    const [ { total } ] = await this.selectQuery<{ total: string }>(`SELECT COUNT(*) AS total FROM "actor" WHERE "url" = :url`, { url })
+
+    return parseInt(total, 10)
+  }
+
+  async getActorPrivateKey (actorUrl: string) {
+    const rows = await this.selectQuery<{ privateKey: string }>(`SELECT "privateKey" FROM "actor" WHERE "url" = :actorUrl`, { actorUrl })
+
+    return rows[0]?.privateKey
+  }
+
+  // ---------------------------------------------------------------------------
+
+  listVideoRates () {
+    return this.selectQuery<{ url: string, accountId: number }>(`SELECT "url", "accountId" FROM "accountVideoRate"`)
+  }
+
+  async listVideoRedundancyUrls () {
+    const rows = await this.selectQuery<{ url: string }>(`SELECT "url" FROM "videoRedundancy"`)
+
+    return rows.map(r => r.url)
+  }
+
+  async listLocalVideoViewerUrls () {
+    const rows = await this.selectQuery<{ url: string }>(`SELECT "url" FROM "localVideoViewer" ORDER BY "id" ASC`)
+
+    return rows.map(r => r.url)
+  }
+
+  // ---------------------------------------------------------------------------
+
+  async listVideoShareUrlsOf (uuid: string) {
+    const rows = await this.selectQuery<{ url: string }>(
+      `SELECT "videoShare"."url" FROM "videoShare" INNER JOIN "video" ON "video"."id" = "videoShare"."videoId" ` +
+        `WHERE "video"."uuid" = :uuid`,
+      { uuid }
+    )
+
+    return rows.map(r => r.url)
+  }
+
+  async countVideoSharesByUrl (url: string) {
+    const [ { total } ] = await this.selectQuery<{ total: string }>(`SELECT COUNT(*) AS total FROM "videoShare" WHERE "url" = :url`, {
+      url
+    })
+
+    return parseInt(total, 10)
+  }
+
+  createVideoShare (options: {
+    url: string
+    actorUrl: string
+    videoUUID: string
+  }) {
+    const { url, actorUrl, videoUUID } = options
+
+    return this.updateQuery(
+      `INSERT INTO "videoShare" ("url", "actorId", "videoId", "createdAt", "updatedAt") VALUES (` +
+        `:url, (SELECT "id" FROM "actor" WHERE "url" = :actorUrl), (SELECT "id" FROM "video" WHERE "uuid" = :videoUUID), NOW(), NOW())`,
+      { url, actorUrl, videoUUID }
+    )
   }
 
   setActorField (to: string, field: string, value: string) {
@@ -37,8 +110,41 @@ export class SQLCommand {
     return this.updateQuery(`UPDATE video SET ${this.escapeColumnName(field)} = :value WHERE uuid = :uuid`, { value, uuid })
   }
 
+  createVideoStat (options: {
+    uuid: string
+    views: number
+    startDate: string
+    downloads?: number
+  }) {
+    const { uuid, views, startDate, downloads = 0 } = options
+
+    return this.updateQuery(
+      `INSERT INTO "videoStat" ("startDate", "endDate", "views", "downloads", "videoId", "createdAt") ` +
+        `SELECT :startDate, :startDate, :views, :downloads, video.id, NOW() FROM video WHERE video.uuid = :uuid`,
+      { startDate, views, downloads, uuid }
+    )
+  }
+
   setPlaylistField (uuid: string, field: string, value: string) {
     return this.updateQuery(`UPDATE "videoPlaylist" SET ${this.escapeColumnName(field)} = :value WHERE uuid = :uuid`, { value, uuid })
+  }
+
+  async countPlaylistsByUUID (uuid: string) {
+    const [ { total } ] = await this.selectQuery<{ total: string }>(
+      `SELECT COUNT(*) AS total FROM "videoPlaylist" WHERE "uuid" = :uuid`,
+      { uuid }
+    )
+
+    return parseInt(total, 10)
+  }
+
+  async countVideoCommentsByText (text: string) {
+    const [ { total } ] = await this.selectQuery<{ total: string }>(
+      `SELECT COUNT(*) AS total FROM "videoComment" WHERE "text" = :text`,
+      { text }
+    )
+
+    return parseInt(total, 10)
   }
 
   async countVideoViewsOf (uuid: string) {
@@ -81,6 +187,25 @@ export class SQLCommand {
     )
   }
 
+  async removeVideoFilesOf (uuid: string) {
+    await this.updateQuery(
+      `DELETE FROM "videoFile" ` +
+        `WHERE "videoId" IN (SELECT id FROM "video" WHERE uuid = :uuid) OR ` +
+        `"videoStreamingPlaylistId" IN (` +
+        `SELECT "videoStreamingPlaylist".id FROM "videoStreamingPlaylist" ` +
+        `INNER JOIN video ON video.id = "videoStreamingPlaylist"."videoId" AND "video".uuid = :uuid` +
+        `)`,
+      { uuid }
+    )
+
+    await this.updateQuery(
+      `DELETE FROM "videoStreamingPlaylist" WHERE "videoId" IN (SELECT id FROM "video" WHERE uuid = :uuid)`,
+      { uuid }
+    )
+
+    await this.setVideoField(uuid, 'state', VideoState.TRANSCODING_FAILED + '')
+  }
+
   async setUserExportStorageOf (userId: number, storage: FileStorageType) {
     await this.updateQuery(`UPDATE "userExport" SET storage = :storage WHERE "userId" = :userId`, { storage, userId })
   }
@@ -92,10 +217,58 @@ export class SQLCommand {
     )
   }
 
+  async setImageStorageOf (table: 'actorImage' | 'thumbnail' | 'storyboard' | 'uploadImage', filename: string, storage: FileStorageType) {
+    await this.updateQuery(`UPDATE "${table}" SET storage = :storage WHERE filename = :filename`, { storage, filename })
+  }
+
+  async setVideoFileTorrentUrlOf (uuid: string, torrentUrl: string) {
+    await this.updateQuery(
+      `UPDATE "videoFile" SET "torrentUrl" = :torrentUrl ` +
+        `WHERE "videoId" IN (SELECT id FROM "video" WHERE uuid = :uuid) OR ` +
+        `"videoStreamingPlaylistId" IN (` +
+        `SELECT "videoStreamingPlaylist".id FROM "videoStreamingPlaylist" ` +
+        `INNER JOIN video ON video.id = "videoStreamingPlaylist"."videoId" AND "video".uuid = :uuid` +
+        `)`,
+      { torrentUrl, uuid }
+    )
+  }
+
+  async setVideoCaptionFileUrlOf (uuid: string, fileUrl: string) {
+    await this.updateQuery(
+      `UPDATE "videoCaption" SET "fileUrl" = :fileUrl, "cached" = false ` +
+        `WHERE "videoId" IN (SELECT id FROM "video" WHERE uuid = :uuid)`,
+      { fileUrl, uuid }
+    )
+  }
+
+  async setStreamingPlaylistUrlOf (uuid: string, playlistUrl: string) {
+    await this.updateQuery(
+      `UPDATE "videoStreamingPlaylist" SET "playlistUrl" = :playlistUrl ` +
+        `WHERE "videoId" IN (SELECT id FROM "video" WHERE uuid = :uuid)`,
+      { playlistUrl, uuid }
+    )
+  }
+
+  async setTorrentStorageOf (torrentFilename: string, storage: FileStorageType) {
+    await this.updateQuery(
+      `UPDATE "videoFile" SET "torrentStorage" = :storage WHERE "torrentFilename" = :torrentFilename`,
+      { storage, torrentFilename }
+    )
+  }
+
   // ---------------------------------------------------------------------------
 
   async setUserEmail (username: string, email: string) {
     await this.updateQuery(`UPDATE "user" SET email = :email WHERE "username" = :username`, { email, username })
+  }
+
+  async getUserExternalId (username: string) {
+    const rows = await this.selectQuery<{ pluginAuthExternalId: string }>(
+      `SELECT "pluginAuthExternalId" FROM "user" WHERE "username" = :username`,
+      { username }
+    )
+
+    return rows[0]?.pluginAuthExternalId
   }
 
   // ---------------------------------------------------------------------------
@@ -104,6 +277,13 @@ export class SQLCommand {
     await this.updateQuery(
       `UPDATE "videoImport" SET "targetUrl" = :importUrl WHERE id = :videoImportId`,
       { importUrl, videoImportId }
+    )
+  }
+
+  async setImportAttempts (videoImportId: number, attempts: number) {
+    await this.updateQuery(
+      `UPDATE "videoImport" SET "attempts" = :attempts WHERE id = :videoImportId`,
+      { attempts, videoImportId }
     )
   }
 
@@ -153,12 +333,13 @@ export class SQLCommand {
   // ---------------------------------------------------------------------------
 
   async getPlaylistInfohash (playlistId: number) {
-    const query = 'SELECT "p2pMediaLoaderInfohashes" FROM "videoStreamingPlaylist" WHERE id = :playlistId'
+    const query = `SELECT CONVERT_FROM("infohash", 'SQL_ASCII') AS "infohash" ` +
+      `FROM "videoInfohash" WHERE "videoStreamingPlaylistId" = :playlistId`
 
-    const result = await this.selectQuery<{ p2pMediaLoaderInfohashes: string }>(query, { playlistId })
+    const result = await this.selectQuery<{ infohash: string }>(query, { playlistId })
     if (!result || result.length === 0) return []
 
-    return result[0].p2pMediaLoaderInfohashes
+    return result.map(r => r.infohash)
   }
 
   // ---------------------------------------------------------------------------

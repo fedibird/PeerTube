@@ -1,8 +1,10 @@
 import { HttpStatusCode, LiveVideo, VideoDetails, VideoEmbedPrivacyAllowed, VideoToken } from '@peertube/peertube-models'
 import { logger } from '../../../root-helpers'
-import { PeerTubeServerError } from '../../../types'
 import { AuthHTTP } from './auth-http'
+import { buildResponseError, parseJSONResponse } from './http-response'
 import { getBackendUrl } from './url'
+
+const VIDEO_FETCH_ERROR = 'We cannot fetch the video. Please try again later.'
 
 export class VideoFetcher {
   constructor (private readonly http: AuthHTTP) {
@@ -17,7 +19,7 @@ export class VideoFetcher {
     try {
       videoResponse = await videoPromise
       isResponseOk = videoResponse.status === HttpStatusCode.OK_200
-    } catch (err) {
+    } catch (err: any) {
       logger.error(err)
 
       isResponseOk = false
@@ -30,12 +32,9 @@ export class VideoFetcher {
         throw new Error('This video does not exist.')
       }
 
-      if (status === HttpStatusCode.UNAUTHORIZED_401 || status === HttpStatusCode.FORBIDDEN_403) {
-        const res = await videoResponse.json()
-        throw new PeerTubeServerError(res.message || res.detail, res.code)
-      }
+      if (videoResponse) throw await buildResponseError(videoResponse, VIDEO_FETCH_ERROR)
 
-      throw new Error('We cannot fetch the video. Please try again later.')
+      throw new Error(VIDEO_FETCH_ERROR)
     }
 
     const captionsPromise = this.loadVideoCaptions({ videoId, videoPassword })
@@ -48,12 +47,12 @@ export class VideoFetcher {
 
   loadLive (video: VideoDetails, videoPassword?: string) {
     return this.http.fetch(this.getLiveUrl(video.uuid), { optionalAuth: true }, videoPassword)
-      .then(res => res.json() as Promise<LiveVideo>)
+      .then(res => parseJSONResponse<LiveVideo>(res, VIDEO_FETCH_ERROR))
   }
 
   loadVideoToken (video: VideoDetails, videoPassword?: string) {
     return this.http.fetch(this.getVideoTokenUrl(video.uuid), { optionalAuth: true, method: 'POST' }, videoPassword)
-      .then(res => res.json() as Promise<VideoToken>)
+      .then(res => parseJSONResponse<VideoToken>(res, VIDEO_FETCH_ERROR))
       .then(token => token.files.token)
   }
 
@@ -63,8 +62,9 @@ export class VideoFetcher {
     const params = new URLSearchParams()
     params.append('domain', new URL(document.referrer).host)
 
-    return this.http.fetch(this.getVideoUrl(video.uuid) + '/embed-privacy/allowed?' + params.toString(), { optionalAuth: false })
-      .then(res => res.json() as Promise<VideoEmbedPrivacyAllowed>)
+    // Send auth so the owner can embed their private/internal video
+    return this.http.fetch(this.getVideoUrl(video.uuid) + '/embed-privacy/allowed?' + params.toString(), { optionalAuth: true })
+      .then(res => parseJSONResponse<VideoEmbedPrivacyAllowed>(res, VIDEO_FETCH_ERROR))
       .then(({ domainAllowed }) => domainAllowed)
   }
 

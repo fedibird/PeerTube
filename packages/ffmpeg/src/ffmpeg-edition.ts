@@ -2,6 +2,7 @@ import { MutexInterface } from 'async-mutex'
 import { FilterSpecification } from 'fluent-ffmpeg'
 import { FFmpegCommandWrapper, FFmpegCommandWrapperOptions } from './ffmpeg-command-wrapper.js'
 import { ffprobePromise, getVideoStreamDimensionsInfo, getVideoStreamDuration, getVideoStreamFPS, hasAudioStream } from './ffprobe.js'
+import { toNumber } from './ffmpeg-utils.js'
 import { presetVOD } from './shared/presets.js'
 
 type BaseStudioOptions = {
@@ -30,6 +31,8 @@ export class FFmpegEdition {
   ) {
     const { videoInputPath, separatedAudioInputPath, outputPath, inputFileMutexReleaser } = options
 
+    checkOptionalNumbersOrThrow('cut', [ options.start, options.end ])
+
     const mainProbe = await ffprobePromise(videoInputPath)
     const fps = await getVideoStreamFPS(videoInputPath, mainProbe)
     const { resolution } = await getVideoStreamDimensionsInfo(videoInputPath, mainProbe)
@@ -47,7 +50,9 @@ export class FFmpegEdition {
       videoStreamOnly: false,
       fps,
       canCopyAudio: false,
-      canCopyVideo: false
+      canCopyVideo: false,
+
+      chainComplexFilters: null
     })
 
     if (options.start) {
@@ -74,12 +79,46 @@ export class FFmpegEdition {
   ) {
     const { watermarkPath, videoInputPath, separatedAudioInputPath, outputPath, videoFilters, inputFileMutexReleaser } = options
 
+    checkOptionalNumbersOrThrow('watermark', [
+      videoFilters?.watermarkSizeRatio,
+      videoFilters?.horizontalMarginRatio,
+      videoFilters?.verticalMarginRatio
+    ], { required: true })
+
     const videoProbe = await ffprobePromise(videoInputPath)
     const fps = await getVideoStreamFPS(videoInputPath, videoProbe)
     const { resolution, height } = await getVideoStreamDimensionsInfo(videoInputPath, videoProbe)
 
-    const command = this.commandWrapper.buildCommand([ ...this.buildInputs(options), watermarkPath ], inputFileMutexReleaser)
+    this.commandWrapper.buildCommand([ ...this.buildInputs(options), watermarkPath ], inputFileMutexReleaser)
       .output(outputPath)
+
+    const videoInput = 0
+    const imageInput = separatedAudioInputPath
+      ? 2
+      : 1
+
+    const complexFilters: FilterSpecification[] = [
+      // Scale watermark
+      {
+        inputs: [ `${imageInput}` ],
+        filter: 'scale',
+        options: {
+          w: '-1',
+          h: `${height * videoFilters.watermarkSizeRatio}`
+        },
+        outputs: [ 'v_watermark' ]
+      },
+
+      {
+        inputs: [ `${videoInput}`, 'v_watermark' ],
+        filter: 'overlay',
+        options: {
+          x: `main_w - overlay_w - (main_h * ${videoFilters.horizontalMarginRatio})`,
+          y: `main_h * ${videoFilters.verticalMarginRatio}`
+        },
+        outputs: [ 'v_overlay' ]
+      }
+    ]
 
     await presetVOD({
       commandWrapper: this.commandWrapper,
@@ -91,37 +130,16 @@ export class FFmpegEdition {
       videoStreamOnly: false,
       fps,
       canCopyAudio: true,
-      canCopyVideo: false
-    })
+      canCopyVideo: false,
 
-    const videoInput = 0
-    const imageInput = separatedAudioInputPath
-      ? 2
-      : 1
-
-    const complexFilter: FilterSpecification[] = [
-      // Scale watermark
-      {
-        inputs: [ `[${imageInput}]` ],
-        filter: 'scale',
-        options: {
-          w: '-1',
-          h: `${height * videoFilters.watermarkSizeRatio}`
-        },
-        outputs: [ '[watermark]' ]
+      chainComplexFilters: {
+        complexFilters,
+        lastVideoInput: 'v_overlay'
       },
 
-      {
-        inputs: [ `[${videoInput}]`, '[watermark]' ],
-        filter: 'overlay',
-        options: {
-          x: `main_w - overlay_w - (main_h * ${videoFilters.horizontalMarginRatio})`,
-          y: `main_h * ${videoFilters.verticalMarginRatio}`
-        }
-      }
-    ]
-
-    command.complexFilter(complexFilter)
+      // The watermark is not 3D
+      ignoreInputStereo3D: true
+    })
 
     await this.commandWrapper.runCommand()
   }
@@ -154,33 +172,10 @@ export class FFmpegEdition {
       : videoInput
 
     const introInput = audioInput + 1
-    let introAudio = introInput
-
-    if (!introOutroHasAudio && mainHasAudio) {
-      const duration = await getVideoStreamDuration(introOutroPath, introOutroProbe)
-
-      command.input('anullsrc')
-      command.withInputFormat('lavfi')
-      command.withInputOption('-t ' + duration)
-
-      introAudio++
-    }
-
-    await presetVOD({
-      commandWrapper: this.commandWrapper,
-
-      videoInputPath,
-      separatedAudioInputPath,
-
-      resolution,
-      videoStreamOnly: false,
-      fps,
-      canCopyAudio: false,
-      canCopyVideo: false
-    })
+    let introOutroAudio = `${introInput}:a`
 
     // Add black background to correctly scale intro/outro with padding
-    const complexFilter: FilterSpecification[] = [
+    const complexFilters: FilterSpecification[] = [
       {
         inputs: [ `${introInput}`, `${videoInput}` ],
         filter: 'scale2ref',
@@ -229,15 +224,28 @@ export class FFmpegEdition {
       }
     ]
 
+    if (!introOutroHasAudio && mainHasAudio) {
+      const duration = await getVideoStreamDuration(introOutroPath, introOutroProbe)
+
+      // Generate silence in the filter graph rather than using `withInputFormat` that causes issues with recent ffmpeg versions
+      complexFilters.push({
+        filter: 'anullsrc',
+        options: { d: duration },
+        outputs: 'intro-outro-silence'
+      })
+
+      introOutroAudio = 'intro-outro-silence'
+    }
+
     const concatFilter = {
-      inputs: [],
+      inputs: [], // Defined later as it depends on the presence of audio and the type (intro or outro)
       filter: 'concat',
       options: {
         n: 2,
         v: 1,
         unsafe: 1
       },
-      outputs: [ 'v' ]
+      outputs: [ 'concat' ]
     }
 
     const introOutroFilterInputs = [ 'intro-outro-resized' ]
@@ -246,7 +254,7 @@ export class FFmpegEdition {
     if (mainHasAudio) {
       mainFilterInputs.push(`${audioInput}:a`)
 
-      introOutroFilterInputs.push(`${introAudio}:a`)
+      introOutroFilterInputs.push(introOutroAudio)
     }
 
     if (type === 'intro') {
@@ -257,15 +265,36 @@ export class FFmpegEdition {
 
     if (mainHasAudio) {
       concatFilter.options['a'] = 1
-      concatFilter.outputs.push('a')
+      concatFilter.outputs.push('a_out')
 
-      command.outputOption('-map [a]')
+      command.outputOption('-map [a_out]')
     }
 
-    command.outputOption('-map [v]')
+    command.outputOption('-map [v_out]')
 
-    complexFilter.push(concatFilter)
-    command.complexFilter(complexFilter)
+    complexFilters.push(concatFilter)
+
+    await presetVOD({
+      commandWrapper: this.commandWrapper,
+
+      videoInputPath,
+      separatedAudioInputPath,
+
+      resolution,
+      videoStreamOnly: false,
+      fps,
+      canCopyAudio: false,
+      canCopyVideo: false,
+
+      chainComplexFilters: {
+        complexFilters,
+        lastVideoInput: 'concat',
+        videoOutput: 'v_out'
+      },
+
+      // The intro/outro is not 3D
+      ignoreInputStereo3D: true
+    })
 
     await this.commandWrapper.runCommand()
   }
@@ -275,7 +304,12 @@ export class FFmpegEdition {
       segments: { start: number, end: number }[]
     }
   ) {
-    const { videoInputPath, separatedAudioInputPath, outputPath, inputFileMutexReleaser, segments } = options
+    const { videoInputPath, separatedAudioInputPath, outputPath, inputFileMutexReleaser } = options
+
+    const segments = (options.segments || []).map(s => ({
+      start: toPositiveNumberOrThrow('remove segments', s?.start),
+      end: toPositiveNumberOrThrow('remove segments', s?.end)
+    }))
 
     const mainProbe = await ffprobePromise(videoInputPath)
     const fps = await getVideoStreamFPS(videoInputPath, mainProbe)
@@ -303,6 +337,64 @@ export class FFmpegEdition {
     const command = this.commandWrapper.buildCommand(this.buildInputs(options), inputFileMutexReleaser)
       .output(outputPath)
 
+    const complexFilters: FilterSpecification[] = []
+
+    // Split input streams so each keep interval gets its own copy
+    complexFilters.push({
+      inputs: [ `${videoInput}:v` ],
+      filter: 'split',
+      options: keepIntervals.length,
+      outputs: keepIntervals.map((_, i) => `vsrc${i}`)
+    })
+
+    if (mainHasAudio) {
+      complexFilters.push({
+        inputs: [ `${audioInput}:a` ],
+        filter: 'asplit',
+        options: keepIntervals.length,
+        outputs: keepIntervals.map((_, i) => `asrc${i}`)
+      })
+    }
+
+    // Trim each keep interval and reset timestamps
+    for (let i = 0; i < keepIntervals.length; i++) {
+      const { start, end } = keepIntervals[i]
+
+      complexFilters.push(
+        { inputs: [ `vsrc${i}` ], filter: 'trim', options: { start, end }, outputs: [ `vtrimmed${i}` ] },
+        { inputs: [ `vtrimmed${i}` ], filter: 'setpts', options: 'PTS-STARTPTS', outputs: [ `v${i}` ] }
+      )
+
+      if (mainHasAudio) {
+        complexFilters.push(
+          { inputs: [ `asrc${i}` ], filter: 'atrim', options: { start, end }, outputs: [ `atrimmed${i}` ] },
+          { inputs: [ `atrimmed${i}` ], filter: 'asetpts', options: 'PTS-STARTPTS', outputs: [ `a${i}` ] }
+        )
+      }
+    }
+
+    // Concatenate all keep intervals
+    const concatInputs: string[] = []
+    for (let i = 0; i < keepIntervals.length; i++) {
+      concatInputs.push(`v${i}`)
+      if (mainHasAudio) concatInputs.push(`a${i}`)
+    }
+
+    const concatOptions: Record<string, number> = { n: keepIntervals.length, v: 1 }
+    const concatOutputs = [ 'v_concat' ]
+
+    if (mainHasAudio) {
+      concatOptions.a = 1
+      concatOutputs.push('a_out')
+    }
+
+    complexFilters.push({
+      inputs: concatInputs,
+      filter: 'concat',
+      options: concatOptions,
+      outputs: concatOutputs
+    })
+
     await presetVOD({
       commandWrapper: this.commandWrapper,
 
@@ -313,71 +405,17 @@ export class FFmpegEdition {
       videoStreamOnly: false,
       fps,
       canCopyAudio: false,
-      canCopyVideo: false
-    })
+      canCopyVideo: false,
 
-    const N = keepIntervals.length
-    const complexFilter: FilterSpecification[] = []
-
-    // Split input streams so each keep interval gets its own copy
-    complexFilter.push({
-      inputs: [ `${videoInput}:v` ],
-      filter: 'split',
-      options: N,
-      outputs: keepIntervals.map((_, i) => `vsrc${i}`)
-    })
-
-    if (mainHasAudio) {
-      complexFilter.push({
-        inputs: [ `${audioInput}:a` ],
-        filter: 'asplit',
-        options: N,
-        outputs: keepIntervals.map((_, i) => `asrc${i}`)
-      })
-    }
-
-    // Trim each keep interval and reset timestamps
-    for (let i = 0; i < N; i++) {
-      const { start, end } = keepIntervals[i]
-
-      complexFilter.push(
-        { inputs: [ `vsrc${i}` ], filter: 'trim', options: { start, end }, outputs: [ `vtrimmed${i}` ] },
-        { inputs: [ `vtrimmed${i}` ], filter: 'setpts', options: 'PTS-STARTPTS', outputs: [ `v${i}` ] }
-      )
-
-      if (mainHasAudio) {
-        complexFilter.push(
-          { inputs: [ `asrc${i}` ], filter: 'atrim', options: { start, end }, outputs: [ `atrimmed${i}` ] },
-          { inputs: [ `atrimmed${i}` ], filter: 'asetpts', options: 'PTS-STARTPTS', outputs: [ `a${i}` ] }
-        )
+      chainComplexFilters: {
+        complexFilters,
+        lastVideoInput: 'v_concat',
+        videoOutput: 'v_out'
       }
-    }
-
-    // Concatenate all keep intervals
-    const concatInputs: string[] = []
-    for (let i = 0; i < N; i++) {
-      concatInputs.push(`v${i}`)
-      if (mainHasAudio) concatInputs.push(`a${i}`)
-    }
-
-    const concatOptions: Record<string, number> = { n: N, v: 1 }
-    const concatOutputs = [ 'vout' ]
-
-    if (mainHasAudio) {
-      concatOptions.a = 1
-      concatOutputs.push('aout')
-    }
-
-    complexFilter.push({
-      inputs: concatInputs,
-      filter: 'concat',
-      options: concatOptions,
-      outputs: concatOutputs
     })
 
-    command.complexFilter(complexFilter)
-    command.outputOption('-map [vout]')
-    if (mainHasAudio) command.outputOption('-map [aout]')
+    command.outputOption('-map [v_out]')
+    if (mainHasAudio) command.outputOption('-map [a_out]')
 
     await this.commandWrapper.runCommand()
   }
@@ -387,5 +425,25 @@ export class FFmpegEdition {
     separatedAudioInputPath?: string
   }) {
     return [ options.videoInputPath, options.separatedAudioInputPath ].filter(i => !!i)
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+function toPositiveNumberOrThrow (name: string, value: unknown) {
+  const num = toNumber(value)
+
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error(`Invalid ${name} option ${value}`)
+  }
+
+  return num
+}
+
+function checkOptionalNumbersOrThrow (name: string, values: unknown[], options: { required?: boolean } = {}) {
+  for (const value of values) {
+    if ((value === undefined || value === null) && options.required !== true) continue
+
+    toPositiveNumberOrThrow(name, value)
   }
 }

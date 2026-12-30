@@ -4,6 +4,7 @@ import { arrayify } from '@peertube/peertube-core-utils'
 import {
   ActivityPubActor,
   HttpStatusCode,
+  PlaylistElementObject,
   VideoComment,
   VideoCreateResult,
   VideoObject,
@@ -17,12 +18,15 @@ import {
   createMultipleServers,
   doubleFollow,
   makeActivityPubGetRequest,
+  makeGetRequest,
   PeerTubeServer,
   setAccessTokensToServers,
   setDefaultAccountAvatar,
   setDefaultChannelAvatar,
-  setDefaultVideoChannel
+  setDefaultVideoChannel,
+  waitJobs
 } from '@peertube/peertube-server-commands'
+import { SQLCommand } from '@tests/shared/sql-command.js'
 import { processViewersStats } from '@tests/shared/views.js'
 import { expect } from 'chai'
 
@@ -31,9 +35,13 @@ describe('Test ActivityPub', function () {
 
   let video: VideoCreateResult
   let privateVideo: VideoCreateResult
+  let unlistedVideo: VideoCreateResult
 
   let playlist: VideoPlaylistCreateResult
   let privatePlaylist: VideoPlaylistCreateResult
+  let unlistedPlaylist: VideoPlaylistCreateResult
+  let privateVideoPlaylistElementId: number
+  let unlistedPlaylistElementId: number
 
   let comment: VideoComment
 
@@ -145,6 +153,7 @@ describe('Test ActivityPub', function () {
     {
       video = await servers[0].videos.quickUpload({ name: 'video' })
       privateVideo = await servers[0].videos.quickUpload({ name: 'private video', privacy: VideoPrivacy.PRIVATE })
+      unlistedVideo = await servers[0].videos.quickUpload({ name: 'unlisted video', privacy: VideoPrivacy.UNLISTED })
     }
 
     {
@@ -162,6 +171,28 @@ describe('Test ActivityPub', function () {
           videoChannelId: servers[0].store.channel.id
         }
       })
+
+      const { id } = await servers[0].playlists.addElement({
+        playlistId: playlist.id,
+        attributes: { videoId: privateVideo.id }
+      })
+      privateVideoPlaylistElementId = id
+    }
+
+    {
+      unlistedPlaylist = await servers[0].playlists.create({
+        attributes: {
+          displayName: 'unlisted playlist',
+          privacy: VideoPlaylistPrivacy.UNLISTED,
+          videoChannelId: servers[0].store.channel.id
+        }
+      })
+
+      const { id } = await servers[0].playlists.addElement({
+        playlistId: unlistedPlaylist.uuid,
+        attributes: { videoId: video.uuid }
+      })
+      unlistedPlaylistElementId = id
     }
 
     comment = await servers[0].comments.createThread({ text: 'thread', videoId: video.id })
@@ -221,13 +252,17 @@ describe('Test ActivityPub', function () {
     expect(res.header.location).to.equal(servers[0].url + '/videos/watch/' + video.uuid)
   })
 
-  it('Should return the watch action', async function () {
+  it('Should return the watch action of a remote video', async function () {
     this.timeout(50000)
 
-    await servers[0].views.simulateViewer({ id: video.uuid, currentTimes: [ 0, 2 ] })
+    await servers[1].views.simulateViewer({ id: video.uuid, currentTimes: [ 0, 2 ] })
     await processViewersStats(servers)
 
-    const res = await makeActivityPubGetRequest(servers[0].url, '/videos/local-viewer/1', HttpStatusCode.OK_200)
+    const sqlCommand = new SQLCommand(servers[1])
+    const [ viewerUrl ] = await sqlCommand.listLocalVideoViewerUrls()
+    await sqlCommand.cleanup()
+
+    const res = await makeActivityPubGetRequest(servers[1].url, new URL(viewerUrl).pathname, HttpStatusCode.OK_200)
 
     const object: WatchActionObject = res.body
     expect(object.type).to.equal('WatchAction')
@@ -238,9 +273,141 @@ describe('Test ActivityPub', function () {
     expect(object.watchSections[0].endTimestamp).to.equal(2)
   })
 
+  it('Should not return the watch action of a local video', async function () {
+    this.timeout(50000)
+
+    // Stats of a local viewer
+    await servers[0].views.simulateViewer({ id: privateVideo.uuid, token: servers[0].accessToken, currentTimes: [ 0, 2 ] })
+    await processViewersStats(servers)
+
+    // servers[0] has stats received from servers[1] and stats of its local viewer
+    const sqlCommand = new SQLCommand(servers[0])
+    const viewerUrls = await sqlCommand.listLocalVideoViewerUrls()
+    await sqlCommand.cleanup()
+
+    expect(viewerUrls).to.have.length.above(0)
+
+    for (const url of viewerUrls) {
+      await makeActivityPubGetRequest(servers[0].url, new URL(url).pathname, HttpStatusCode.NOT_FOUND_404)
+    }
+  })
+
+  it('Should not return a watch action by its numeric id', async function () {
+    await makeActivityPubGetRequest(servers[1].url, '/videos/local-viewer/1', HttpStatusCode.BAD_REQUEST_400)
+  })
+
+  it('Should only return rates of public videos', async function () {
+    for (const id of [ video.id, privateVideo.id, unlistedVideo.id ]) {
+      await servers[0].videos.rate({ id, rating: 'like' })
+    }
+
+    await makeActivityPubGetRequest(servers[0].url, '/accounts/root/likes/' + video.id, HttpStatusCode.OK_200)
+
+    await makeActivityPubGetRequest(servers[0].url, '/accounts/root/likes/' + privateVideo.id, HttpStatusCode.NOT_FOUND_404)
+    await makeActivityPubGetRequest(servers[0].url, '/accounts/root/likes/' + unlistedVideo.id, HttpStatusCode.NOT_FOUND_404)
+  })
+
+  it('Should cache video sub-resources fetched by remote servers', async function () {
+    await waitJobs(servers)
+
+    for (const suffix of [ '/likes', '/dislikes', '/player-settings', '/chapters' ]) {
+      for (const id of [ video.uuid, video.shortUUID ]) {
+        const path = '/videos/watch/' + id + suffix
+
+        await makeActivityPubGetRequest(servers[0].url, path)
+
+        const res = await makeActivityPubGetRequest(servers[0].url, path)
+        expect(res.headers['x-api-cache-cached'], path).to.equal('true')
+      }
+    }
+  })
+
+  it('Should not serve outdated rates after a rate change', async function () {
+    const path = '/videos/watch/' + video.uuid + '/likes'
+
+    {
+      const { body } = await makeActivityPubGetRequest(servers[0].url, path)
+      expect(body.totalItems).to.equal(1)
+    }
+
+    await servers[1].videos.rate({ id: video.uuid, rating: 'like' })
+    await waitJobs(servers)
+
+    {
+      const { body } = await makeActivityPubGetRequest(servers[0].url, path)
+      expect(body.totalItems).to.equal(2)
+    }
+
+    // Server 2 synced the rates of the video when receiving its update
+    const remoteVideo = await servers[1].videos.get({ id: video.uuid })
+    expect(remoteVideo.likes).to.equal(2)
+  })
+
+  it('Should not expose announces and comments of a non public video by its numeric id', async function () {
+    const { id: commentId } = await servers[0].comments.createThread({ videoId: unlistedVideo.uuid, text: 'unlisted comment' })
+
+    await makeActivityPubGetRequest(servers[0].url, `/videos/watch/${unlistedVideo.uuid}/comments/${commentId}`, HttpStatusCode.OK_200)
+    await makeActivityPubGetRequest(servers[0].url, `/videos/watch/${unlistedVideo.id}/comments/${commentId}`, HttpStatusCode.NOT_FOUND_404)
+  })
+
+  it('Should return the first page of a collection with an invalid page', async function () {
+    for (const page of [ '-1', '0', '1e21', '99999999999' ]) {
+      const { body } = await makeActivityPubGetRequest(servers[0].url, '/accounts/root/followers?page=' + page, HttpStatusCode.OK_200)
+
+      expect(body.type).to.equal('OrderedCollection')
+    }
+  })
+
   it('Should not return private video or private playlist', async function () {
     await makeActivityPubGetRequest(servers[0].url, '/videos/watch/' + privateVideo.uuid, HttpStatusCode.UNAUTHORIZED_401)
     await makeActivityPubGetRequest(servers[0].url, '/video-playlists/' + privatePlaylist.uuid, HttpStatusCode.UNAUTHORIZED_401)
+  })
+
+  it('Should not replay a cached response of an authenticated request to an anonymous user', async function () {
+    const accept = 'application/activity+json,text/html;q=0.9,*/*;q=0.8'
+
+    for (const path of [ '/videos/watch/' + unlistedVideo.id, '/w/' + unlistedVideo.id ]) {
+      await makeGetRequest({ url: servers[0].url, path, accept, token: servers[0].accessToken, expectedStatus: HttpStatusCode.OK_200 })
+
+      await makeActivityPubGetRequest(servers[0].url, path, HttpStatusCode.UNAUTHORIZED_401)
+    }
+
+    {
+      const path = '/feeds/video-comments.json'
+      const query = { videoId: unlistedVideo.id }
+
+      await makeGetRequest({ url: servers[0].url, path, query, token: servers[0].accessToken, expectedStatus: HttpStatusCode.OK_200 })
+
+      await makeGetRequest({ url: servers[0].url, path, query, expectedStatus: HttpStatusCode.UNAUTHORIZED_401 })
+    }
+  })
+
+  it('Should not replay a cached unauthorized response to an authenticated user', async function () {
+    const path = '/videos/watch/' + unlistedVideo.id
+    const accept = 'application/activity+json,text/html;q=0.9,*/*;q=0.8'
+
+    await makeActivityPubGetRequest(servers[0].url, path, HttpStatusCode.UNAUTHORIZED_401)
+    await makeGetRequest({ url: servers[0].url, path, accept, token: servers[0].accessToken, expectedStatus: HttpStatusCode.OK_200 })
+  })
+
+  it('Should not leak the URL of a private video that is a member of a public playlist', async function () {
+    const path = '/video-playlists/' + playlist.uuid + '/videos/' + privateVideoPlaylistElementId
+
+    const res = await makeActivityPubGetRequest(servers[0].url, path)
+    const object: PlaylistElementObject = res.body
+
+    expect(object.url).to.be.null
+  })
+
+  it('Should only return an unlisted playlist element using the playlist UUID', async function () {
+    const suffix = '/videos/' + unlistedPlaylistElementId
+
+    await makeActivityPubGetRequest(servers[0].url, '/video-playlists/' + unlistedPlaylist.id + suffix, HttpStatusCode.NOT_FOUND_404)
+
+    const res = await makeActivityPubGetRequest(servers[0].url, '/video-playlists/' + unlistedPlaylist.uuid + suffix)
+    const object: PlaylistElementObject = res.body
+
+    expect(object.url).to.equal(servers[0].url + '/videos/watch/' + video.uuid)
   })
 
   after(async function () {

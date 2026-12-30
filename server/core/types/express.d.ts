@@ -6,6 +6,7 @@ import {
   ServerLogLevel,
   VideoCreate
 } from '@peertube/peertube-models'
+import { SignupMode } from '@server/lib/signup.ts'
 import { RegisterServerAuthExternalOptions } from '@server/types/index.js'
 import {
   MAbuseMessage,
@@ -13,6 +14,8 @@ import {
   MAccountBlocklist,
   MActorFollowActorsDefault,
   MActorUrl,
+  MBlocklistSubscription,
+  MChangeOwnershipFull,
   MChannelBannerAccountDefault,
   MChannelCollaboratorAccount,
   MChannelSyncChannel,
@@ -21,7 +24,6 @@ import {
   MStreamingPlaylist,
   MUserAccountUrl,
   MUserExport,
-  MChangeOwnershipFull,
   MVideoEmbedDomain,
   MVideoFile,
   MVideoFormattableDetails,
@@ -32,10 +34,11 @@ import {
   MVideoPassword,
   MVideoPlaylistFull,
   MVideoPlaylistFullSummary,
-  MVideoThumbnails,
+  MVideoThumbnailsBlacklist,
   MVideoWithBlacklist,
   MVideoWithRights,
-  MWatchedWordsList
+  MWatchedWordsList,
+  MWatchedWordsSubscription
 } from '@server/types/models/index.js'
 import { MOAuthToken, MOAuthTokenUser } from '@server/types/models/oauth/oauth-token.js'
 import { MPlugin, MServer, MServerBlocklist } from '@server/types/models/server.js'
@@ -43,6 +46,7 @@ import { MVideoImportDefault } from '@server/types/models/video/video-import.js'
 import { MVideoPlaylistElement, MVideoPlaylistElementVideoUrlPlaylistPrivacy } from '@server/types/models/video/video-playlist-element.js'
 import { MAccountVideoRateAccountVideo } from '@server/types/models/video/video-rate.js'
 import { Metadata, File as UploadXFile } from '@uploadx/core'
+import { Job as BullJob } from 'bullmq'
 import { FfprobeData } from 'fluent-ffmpeg'
 import { OutgoingHttpHeaders } from 'http'
 import { Writable } from 'stream'
@@ -55,6 +59,7 @@ import {
   MComment,
   MCommentOwnerVideoReply,
   MUserDefault,
+  MVideoAP,
   MVideoBlacklist,
   MVideoCaptionVideo,
   MVideoFull,
@@ -63,7 +68,6 @@ import {
 } from './models/index.js'
 import { MRunner, MRunnerJobRunner, MRunnerRegistrationToken } from './models/runners/index.js'
 import { MVideoSource } from './models/video/video-source.js'
-import { SignupMode } from '@server/lib/signup.ts'
 
 declare module 'express' {
   export interface Request {
@@ -92,28 +96,42 @@ declare module 'express' {
 
   // ---------------------------------------------------------------------------
 
-  // Upload file with a duration added by our middleware
-  export type VideoLegacyUploadFile = Pick<Express.Multer.File, 'path' | 'filename' | 'size' | 'originalname'> & {
+  export type VideoUploadMetadata = {
     duration?: number
+
+    // Local path to the uploaded video file or temporary path for staged uploads (filled by `makeUploadXFileAvailableForHookIfNeeded()`)
+    path: string
+
+    // Resumable uploads streamed to object storage staging
+    stagingKey?: string
+    ffmpegInput?: string
+
+    // Presigned URL of the staged upload, given to plugins of upload accept hooks
+    url?: string
   }
+
+  // Upload file with a duration added by our middleware
+  export type VideoLegacyUploadFile = Pick<Express.Multer.File, 'path' | 'filename' | 'size' | 'originalname'> & VideoUploadMetadata
 
   // Our custom UploadXFile object using our custom metadata
   export type CustomUploadXFile<T extends Metadata> = UploadXFile & { metadata: T }
 
-  export type EnhancedUploadXFile = CustomUploadXFile<Metadata> & {
-    duration?: number // If video file
-    path: string
+  export type VideoUploadXFile<T extends Metadata> = CustomUploadXFile<T> & VideoUploadMetadata & {
     filename: string
     originalname: string
   }
 
-  // Extends Metadata property of UploadX object when uploading a video
-  export type UploadNewVideoXFileMetadata = Metadata & VideoCreate & {
-    previewfile: Express.Multer.File[]
-    thumbnailfile: Express.Multer.File[]
+  export type ResumableUploadImageFile = Express.Multer.File & {
+    // Set when resumable uploads are staged in object storage, so the process receiving the last chunk can get it
+    // `path` is then only set once this process downloaded the file (makeResumableUploadImagesAvailable())
+    stagingKey?: string
   }
 
-  export type UploadNewVideoUploadXFile = EnhancedUploadXFile & CustomUploadXFile<UploadNewVideoXFileMetadata>
+  // Extends Metadata property of UploadX object when uploading a video
+  export type UploadNewVideoXFileMetadata = Metadata & VideoCreate & {
+    previewfile: ResumableUploadImageFile[]
+    thumbnailfile: ResumableUploadImageFile[]
+  }
 
   // Extends Response with added functions and potential variables passed by middlewares
   interface Response {
@@ -149,14 +167,17 @@ declare module 'express' {
 
       docUrl?: string
 
+      customConfigFile?: Record<string, any>
+
       ffprobe?: FfprobeData
 
       videoAPI?: MVideoFormattableDetails
+      videoAP?: MVideoAP
       videoFull?: MVideoFull
       videoImmutable?: MVideoImmutable
       videoWithBlacklist?: MVideoWithBlacklist
       videoWithRights?: MVideoWithRights
-      videoThumbnails?: MVideoThumbnails
+      videoThumbnailsBlacklist?: MVideoThumbnailsBlacklist
       videoId?: MVideoId
 
       videoLive?: MVideoLiveWithSettingSchedules
@@ -173,11 +194,20 @@ declare module 'express' {
         size: number
         originalname: string
       }
-      uploadVideoFileResumable?: UploadNewVideoUploadXFile
-      updateVideoFileResumable?: EnhancedUploadXFile
-      importUserFileResumable?: EnhancedUploadXFile
+      uploadVideoFileResumable?: VideoUploadXFile<UploadNewVideoXFileMetadata>
+      updateVideoFileResumable?: VideoUploadXFile<Metadata>
+      importUserFileResumable?: VideoUploadXFile<Metadata>
 
       videoImport?: MVideoImportDefault
+
+      // Torrent file of a new video import, parsed and handed over to the process that will run the import job
+      videoImportTorrentFile?: {
+        name: string
+        torrentName: string
+
+        torrentPath: string | null
+        torrentStagingKey?: string
+      }
 
       videoBlacklist?: MVideoBlacklist
 
@@ -259,10 +289,15 @@ declare module 'express' {
       userExport?: MUserExport
 
       watchedWordsList?: MWatchedWordsList
+      watchedWordsSubscription?: MWatchedWordsSubscription
 
       tokenSession?: MOAuthToken
 
       channelCollaborator?: MChannelCollaboratorAccount
+
+      blocklistSubscription?: MBlocklistSubscription
+
+      job?: BullJob
     }
   }
 }

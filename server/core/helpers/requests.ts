@@ -1,21 +1,36 @@
 import { signAsDraftToRequest } from '@misskey-dev/node-http-message-signatures'
+import { redactUrlCredentials } from '@peertube/peertube-core-utils'
+import { pipelinePromise } from '@peertube/peertube-node-utils'
 import { CONFIG } from '@server/initializers/config.js'
+import CacheableLookup from 'cacheable-lookup'
 import { createWriteStream } from 'fs'
 import { remove } from 'fs-extra/esm'
-import got, { OptionsInit, OptionsOfTextResponseBody, OptionsOfUnknownResponseBodyWrapped, Request, RequestError, Response } from 'got'
-import { gotSsrf } from 'got-ssrf'
+import got, {
+  Got,
+  NormalizedOptions,
+  OptionsInit,
+  OptionsOfBufferResponseBody,
+  OptionsOfTextResponseBody,
+  OptionsOfUnknownResponseBodyWrapped,
+  Request,
+  RequestError,
+  Response
+} from 'got'
 import http from 'http'
 import https from 'https'
 import { HttpProxyAgent, HttpsProxyAgent } from '../helpers/hpagent.js'
 import { ACTIVITY_PUB, BINARY_CONTENT_TYPES, PEERTUBE_VERSION, REQUEST_TIMEOUTS, WEBSERVER } from '../initializers/constants.js'
-import { pipelinePromise } from './core-utils.js'
-import { logger, loggerTagsFactory } from './logger.js'
+import { buildUnicastOnlyLookup, getIPFromURLHostname, isResolvingToUnicastOnly, isUnicastIP } from './dns.js'
+import { createLogger } from './logger.js'
 import { getProxy, isProxyEnabled } from './proxy.js'
 
-const lTags = loggerTagsFactory('request')
+const logger = createLogger('request')
 
 export interface PeerTubeRequestError extends Error {
   statusCode?: number
+
+  // Network/TLS error code of the underlying got error (ENOTFOUND, CERT_HAS_EXPIRED...)
+  code?: string
 
   responseBody?: any
   responseHeaders?: any
@@ -26,7 +41,12 @@ export interface PeerTubeRequestError extends Error {
 }
 
 export type PeerTubeRequestOptions = {
+  // Timeout of the entire request, or only until the response headers are received if idleTimeout is set
   timeout?: number
+
+  // Socket inactivity timeout once the response is received, instead of a timeout of the entire request
+  idleTimeout?: number
+
   activityPub?: boolean
   bodyKBLimit?: number // 1MB
 
@@ -39,9 +59,14 @@ export type PeerTubeRequestOptions = {
   jsonResponse?: boolean
 
   followRedirect?: boolean
+
+  preventCrossHostRedirect?: boolean
+
+  // Support AbortSignal for request cancellation (e.g., on job timeout)
+  signal?: AbortSignal
 } & Pick<OptionsInit, 'headers' | 'json' | 'method' | 'searchParams'>
 
-export const unsafeSSRFGot = got.extend({
+const unsafeSSRFGot = got.extend({
   ...getProxyAgent(),
 
   headers: {
@@ -53,14 +78,12 @@ export const unsafeSSRFGot = got.extend({
       const bodyKBLimit = options.context?.bodyKBLimit as number
       if (!bodyKBLimit) throw new Error('No KB limit for this request')
 
-      let controller: AbortController
-      let { signal } = options
+      // Always use our own controller to enforce the body limit, combined with the caller signal if any
+      const controller = new AbortController()
 
-      if (!signal) {
-        controller = new AbortController()
-        signal = controller.signal
-        options.signal = signal
-      }
+      options.signal = options.signal
+        ? AbortSignal.any([ options.signal, controller.signal ])
+        : controller.signal
 
       const promiseOrStream = next(options)
       const bodyLimit = bodyKBLimit * 1000
@@ -69,12 +92,12 @@ export const unsafeSSRFGot = got.extend({
         if (progress.transferred > bodyLimit && progress.percent !== 1) {
           const message = `Exceeded the download limit of ${bodyLimit} B`
           const error = new Error(message)
-          logger.warn(message, lTags())
+          logger.warn(message)
 
           if (options.isStream) {
             ;(promiseOrStream as Request).destroy(error)
           } else {
-            controller?.abort(error)
+            controller.abort(error)
           }
         }
       })
@@ -119,17 +142,56 @@ export const unsafeSSRFGot = got.extend({
       }
     ],
 
+    beforeRedirect: [
+      (options, response) => {
+        if (options.context?.preventCrossHostRedirect !== true) return
+
+        const redirectUrl = buildUrl(options.url)
+        if (redirectUrl.host === new URL(response.url).host) return
+
+        throw new Error(`Cannot follow redirection of ${response.url} to another host (${redirectUrl.href})`)
+      }
+    ],
+
     beforeRetry: [
       (error: RequestError, retryCount: number) => {
-        logger.debug('Retrying request to %s.', error.request.requestUrl, { retryCount, error: buildRequestError(error), ...lTags() })
+        logger.debug('Retrying request to %s.', error.request.requestUrl, { retryCount, error: buildRequestError(error) })
       }
     ]
   }
 })
 
-export const peertubeGot = CONFIG.FEDERATION.PREVENT_SSRF
-  ? got.extend(gotSsrf, unsafeSSRFGot)
+export const peertubeGot: Got = CONFIG.FEDERATION.PREVENT_SSRF
+  ? buildSSRFSafeGot(unsafeSSRFGot)
   : unsafeSSRFGot
+
+export function buildSSRFSafeGot (gotInstance: Got, dnsCache = new CacheableLookup()) {
+  // Node doesn't call the DNS lookup for IP hostnames, they must be checked before the request
+  const checkHost = async (options: NormalizedOptions) => {
+    const hostname = buildUrl(options.url).hostname
+
+    const ip = getIPFromURLHostname(hostname)
+    if (ip) {
+      if (!isUnicastIP(ip)) throw new Error(`Cannot request ${hostname}: not a unicast IP`)
+
+      return
+    }
+
+    // The proxy resolves the hostname and doesn't use our DNS lookup
+    if (isProxyEnabled() && await isResolvingToUnicastOnly(hostname) !== true) {
+      throw new Error(`Cannot request ${hostname}: it does not resolve to unicast IPs only`)
+    }
+  }
+
+  return gotInstance.extend({
+    dnsLookup: buildUnicastOnlyLookup(dnsCache.lookup.bind(dnsCache)),
+
+    hooks: {
+      beforeRequest: [ checkHost ],
+      beforeRedirect: [ checkHost ]
+    }
+  })
+}
 
 // ---------------------------------------------------------------------------
 
@@ -159,6 +221,19 @@ export function doJSONRequest<T> (url: string, options: PeerTubeRequestOptions &
     })
 }
 
+export function doBufferRequest (url: string, options: PeerTubeRequestOptions & { preventSSRF?: false } = {}) {
+  const gotOptions = buildGotOptions(options) as OptionsOfBufferResponseBody
+
+  const gotInstance = options.preventSSRF === false
+    ? unsafeSSRFGot
+    : peertubeGot
+
+  return gotInstance(url, { ...gotOptions, responseType: 'buffer' })
+    .catch(err => {
+      throw buildRequestError(err)
+    })
+}
+
 export async function doRequestAndSaveToFile (url: string, destPath: string, options: PeerTubeRequestOptions = {}) {
   const gotOptions = buildGotOptions({ ...options, timeout: options.timeout ?? REQUEST_TIMEOUTS.FILE })
 
@@ -171,7 +246,7 @@ export async function doRequestAndSaveToFile (url: string, destPath: string, opt
     )
   } catch (err) {
     remove(destPath)
-      .catch(err => logger.error('Cannot remove %s after request failure.', destPath, { err, ...lTags() }))
+      .catch(err => logger.error('Cannot remove %s after request failure.', destPath, { err }))
 
     throw buildRequestError(err)
   }
@@ -186,7 +261,8 @@ export function generateRequestStream (url: string, options: PeerTubeRequestOpti
 export function getProxyAgent () {
   if (!isProxyEnabled()) {
     return {
-      agent: { // Fix issue https://github.com/node-fetch/node-fetch/issues/1735 with Node 20
+      // keepAlive: false is required by the SSRF protection because they are shared with unsafeSSRFGot
+      agent: {
         http: new http.Agent({ keepAlive: false }),
         https: new https.Agent({ keepAlive: false })
       }
@@ -195,7 +271,7 @@ export function getProxyAgent () {
 
   const proxy = getProxy()
 
-  logger.info('Using proxy %s.', proxy, lTags())
+  logger.info('Using proxy %s.', redactUrlCredentials(proxy))
 
   const proxyAgentOptions = {
     keepAlive: true,
@@ -224,6 +300,7 @@ export function buildRequestError (error: RequestError) {
   const newError: PeerTubeRequestError = new Error(error.message)
   newError.name = error.name
   newError.stack = error.stack
+  newError.code = error.code
 
   if (error.response) {
     newError.responseBody = error.response.body
@@ -232,7 +309,7 @@ export function buildRequestError (error: RequestError) {
   }
 
   if (error.options) {
-    newError.requestHeaders = error.options.headers
+    newError.requestHeaders = redactSensitiveHeaders(error.options.headers)
     newError.requestUrl = error.options.url
     newError.requestMethod = error.options.method
   }
@@ -248,10 +325,26 @@ function getUserAgent () {
   return `PeerTube/${PEERTUBE_VERSION} (+${WEBSERVER.URL})`
 }
 
+const SENSITIVE_REQUEST_HEADERS = new Set([ 'authorization', 'proxy-authorization', 'cookie' ])
+
+function redactSensitiveHeaders (headers: Record<string, unknown>) {
+  if (!headers) return headers
+
+  const result: Record<string, unknown> = {}
+
+  for (const [ key, value ] of Object.entries(headers)) {
+    result[key] = SENSITIVE_REQUEST_HEADERS.has(key.toLowerCase())
+      ? 'REDACTED'
+      : value
+  }
+
+  return result
+}
+
 function buildGotOptions (options: PeerTubeRequestOptions): OptionsOfUnknownResponseBodyWrapped {
   const { activityPub, bodyKBLimit = 3000 } = options
 
-  const context = { bodyKBLimit, httpSignature: options.httpSignature }
+  const context = { bodyKBLimit, httpSignature: options.httpSignature, preventCrossHostRedirect: options.preventCrossHostRedirect }
 
   let headers = options.headers || {}
 
@@ -263,16 +356,26 @@ function buildGotOptions (options: PeerTubeRequestOptions): OptionsOfUnknownResp
     headers = { ...headers, accept: ACTIVITY_PUB.ACCEPT_HEADER }
   }
 
+  const timeout = options.timeout ?? REQUEST_TIMEOUTS.DEFAULT
+
   return {
     method: options.method,
     dnsCache: true,
     resolveBodyOnly: false,
-    timeout: {
-      request: options.timeout ?? REQUEST_TIMEOUTS.DEFAULT
-    },
+    timeout: options.idleTimeout
+      ? {
+        lookup: timeout,
+        connect: timeout,
+        secureConnect: timeout,
+        send: timeout,
+        response: timeout,
+        socket: options.idleTimeout
+      }
+      : { request: timeout },
     json: options.json,
     searchParams: options.searchParams,
     followRedirect: options.followRedirect,
+    signal: options.signal,
     retry: {
       limit: 2
     },

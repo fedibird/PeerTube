@@ -1,10 +1,11 @@
-import { Component, OnChanges, inject, input } from '@angular/core'
+import { Component, OnChanges, inject, input, ChangeDetectionStrategy } from '@angular/core'
 import { RouterLink } from '@angular/router'
 import { HooksService } from '@app/core'
 import { GlobalIconComponent } from '@app/shared/shared-icons/global-icon.component'
 import { PTDatePipe } from '@app/shared/shared-main/common/date.pipe'
 import { TimeDurationFormatterPipe } from '@app/shared/shared-main/date/time-duration-formatter.pipe'
 import { VideoDetails } from '@app/shared/shared-main/video/video-details.model'
+import { VideoAIUsage, VideoCommercialContent } from '@peertube/peertube-models'
 
 type PluginMetadata = {
   label: string
@@ -17,9 +18,13 @@ type PluginMetadata = {
   selector: 'my-video-attributes',
   templateUrl: './video-attributes.component.html',
   styleUrls: [ './video-attributes.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [ RouterLink, GlobalIconComponent, TimeDurationFormatterPipe, PTDatePipe ]
 })
 export class VideoAttributesComponent implements OnChanges {
+  protected readonly VideoAIUsage = VideoAIUsage
+  protected readonly VideoCommercialContent = VideoCommercialContent
+
   private hooks = inject(HooksService)
 
   readonly video = input<VideoDetails>(undefined)

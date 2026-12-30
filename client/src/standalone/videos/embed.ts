@@ -9,8 +9,9 @@ import {
   VideoState
 } from '@peertube/peertube-models'
 import type { PeerTubePlayer, VideojsPlayer } from '@peertube/player'
-import { TranslationsManager } from '@root-helpers/translations-manager'
+import { peertubeTranslate } from '@peertube/peertube-core-utils'
 import { PeerTubeServerError } from '@pt-types'
+import { TranslationsManager } from '@root-helpers/translations-manager'
 import type videojs from 'video.js'
 import { getParamString, logger, videoRequiresFileToken } from '../../root-helpers'
 import { PeerTubeEmbedApi } from './embed-api'
@@ -21,6 +22,8 @@ import {
   PeerTubePlugin,
   PeerTubeTheme,
   PlayerOptionsBuilder,
+  parseJSONResponse,
+  PLAYLIST_FETCH_ERROR,
   PlaylistFetcher,
   PlaylistTracker,
   Translations,
@@ -105,7 +108,7 @@ export class PeerTubeEmbed {
     // Issue when we parsed config from HTML, fallback to API
     if (!this.config) {
       this.config = await this.http.fetch(getBackendUrl() + '/api/v1/config', { optionalAuth: false })
-        .then(res => res.json())
+        .then(res => parseJSONResponse<HTMLServerConfig>(res, 'We cannot fetch the video. Please try again later.'))
     }
 
     this.peertubeTheme.loadThemeStyle(this.config)
@@ -127,7 +130,7 @@ export class PeerTubeEmbed {
 
       const [ playlist, playlistElementResult ] = await Promise.all([
         res.playlistResponse.json() as Promise<VideoPlaylist>,
-        res.videosResponse.json() as Promise<ResultList<VideoPlaylistElement>>
+        parseJSONResponse<ResultList<VideoPlaylistElement>>(res.videosResponse, PLAYLIST_FETCH_ERROR)
       ])
 
       if (playlist.videosLength === 0) {
@@ -147,7 +150,7 @@ export class PeerTubeEmbed {
         : 1
 
       this.playlistTracker.setPosition(position)
-    } catch (err) {
+    } catch (err: any) {
       this.playerHTML.displayError(err.message, await this.translationsPromise)
       return undefined
     }
@@ -241,14 +244,16 @@ export class PeerTubeEmbed {
         playerSettingsPromise,
         forceAutoplay
       })
-    } catch (err) {
+    } catch (err: any) {
       if (await this.handlePasswordError(err)) {
         this.loadVideoAndBuildPlayer({ ...options })
         return
       }
 
       if (this.player?.usingPlugin('peertube')) {
-        this.player.peertube().displayFatalError({ error: err, log: false, isTechnicalError: false })
+        const error = new Error(peertubeTranslate(err.message, await this.translationsPromise))
+
+        this.player.peertube().displayFatalError({ error, log: false, isTechnicalError: false })
         return
       }
 
@@ -303,7 +308,11 @@ export class PeerTubeEmbed {
     ])
 
     if (allowed !== true) {
-      throw new Error('This video is not allowed to be embedded on this domain.')
+      throw new Error(
+        video.embedPrivacyPolicy.id === VideoEmbedPrivacyPolicy.DISABLED
+          ? 'Embedding is disabled for this video.'
+          : 'This video is not allowed to be embedded on this domain.'
+      )
     }
 
     const playlist = this.playlistTracker
@@ -391,7 +400,7 @@ export class PeerTubeEmbed {
     const body = document.getElementById('custom-css')
 
     if (this.playerOptionsBuilder.hasBigPlayBackgroundColor()) {
-      body.style.setProperty('--pt-player-big-play-background-color', this.playerOptionsBuilder.getBigPlayBackgroundColor())
+      body.style.setProperty('--pt-player-big-play-bg', this.playerOptionsBuilder.getBigPlayBackgroundColor())
     }
 
     if (this.playerOptionsBuilder.hasForegroundColor()) {

@@ -6,12 +6,15 @@ import validator from 'validator'
 import {
   CONSTRAINTS_FIELDS,
   MIMETYPES,
+  VIDEO_AI_USAGES,
   VIDEO_CATEGORIES,
+  VIDEO_COMMERCIAL_CONTENTS,
   VIDEO_COMMENTS_POLICY,
   VIDEO_LICENCES,
   VIDEO_LIVE,
   VIDEO_PRIVACIES,
   VIDEO_RATE_TYPES,
+  VIDEO_RECOMMENDATION_SCOPES,
   VIDEO_STATES
 } from '../../initializers/constants.js'
 import { exists, isArray, isDateValid, isFileValid } from './misc.js'
@@ -49,6 +52,22 @@ export function isVideoDescriptionValid (value: string) {
 
 export function isVideoCommentsPolicyValid (value: any) {
   return value === null || VIDEO_COMMENTS_POLICY[value] !== undefined
+}
+
+export function isVideoRecommendationScopeValid (value: any) {
+  return VIDEO_RECOMMENDATION_SCOPES[value] !== undefined
+}
+
+export function isVideoAIUsageValid (value: any) {
+  return VIDEO_AI_USAGES[value] !== undefined
+}
+
+export function isVideoAIUsageArrayValid (value: any) {
+  return isArray(value) && value.length <= Object.keys(VIDEO_AI_USAGES).length && value.every(v => isVideoAIUsageValid(v))
+}
+
+export function isVideoCommercialContentValid (value: any) {
+  return VIDEO_COMMERCIAL_CONTENTS[value] !== undefined
 }
 
 export function isVideoSupportValid (value: string) {
@@ -124,7 +143,7 @@ export function isScheduleVideoUpdatePrivacyValid (value: number) {
   return value === VideoPrivacy.UNLISTED || value === VideoPrivacy.PUBLIC || value === VideoPrivacy.INTERNAL
 }
 
-export function isVideoOriginallyPublishedAtValid (value: string | null) {
+export function isVideoPublicationDateValid (value: string | null) {
   return value === null || isDateValid(value)
 }
 
@@ -152,8 +171,7 @@ export function isVideoMagnetUriValid (value: string) {
 }
 
 export function isPasswordValid (password: string) {
-  return password.length >= CONSTRAINTS_FIELDS.VIDEO_PASSWORD.LENGTH.min &&
-    password.length < CONSTRAINTS_FIELDS.VIDEO_PASSWORD.LENGTH.max
+  return validator.default.isLength(password, CONSTRAINTS_FIELDS.VIDEOS.PASSWORD)
 }
 
 export function isValidPasswordProtectedPrivacy (req: Request, res: Response) {
@@ -180,6 +198,9 @@ export function isValidPasswordProtectedPrivacy (req: Request, res: Response) {
   const passwords = req.body.videoPasswords || req.body.passwords || [ req.body.password ]
 
   if (passwords.length === 0) return fail('At least one video password is required.')
+
+  const maxPasswords = CONSTRAINTS_FIELDS.VIDEOS.PASSWORDS.max
+  if (passwords.length > maxPasswords) return fail(`A video cannot have more than ${maxPasswords} passwords.`)
 
   if (new Set(passwords).size !== passwords.length) return fail('Duplicate video passwords are not allowed.')
 

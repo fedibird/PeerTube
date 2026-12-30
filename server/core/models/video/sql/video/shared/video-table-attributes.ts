@@ -22,6 +22,7 @@ export class VideoTableAttributes {
 
     if (this.mode === 'get') {
       attributeKeys = attributeKeys.concat([
+        'publicEmail',
         'support',
         'createdAt',
         'updatedAt'
@@ -79,8 +80,8 @@ export class VideoTableAttributes {
       'filename',
       'fileUrl',
       'torrentFilename',
+      'torrentStorage',
       'torrentUrl',
-      'infoHash',
       'fps',
       'metadataUrl',
       'videoStreamingPlaylistId',
@@ -99,7 +100,6 @@ export class VideoTableAttributes {
       'playlistUrl',
       'playlistFilename',
       'type',
-      'p2pMediaLoaderInfohashes',
       'p2pMediaLoaderPeerVersion',
       'segmentsSha256Filename',
       'segmentsSha256Url',
@@ -128,10 +128,6 @@ export class VideoTableAttributes {
 
   getTagAttributes () {
     return [ 'id', 'name' ]
-  }
-
-  getVideoTagAttributes () {
-    return [ 'videoId', 'tagId', 'createdAt', 'updatedAt' ]
   }
 
   getBlacklistedAttributes () {
@@ -196,15 +192,6 @@ export class VideoTableAttributes {
     return [ 'id', 'url' ]
   }
 
-  getVideoTrackerAttributes () {
-    return [
-      'videoId',
-      'trackerId',
-      'createdAt',
-      'updatedAt'
-    ]
-  }
-
   getVideoAutoTagAttributes () {
     return [ 'videoId', 'accountId', 'automaticTagId' ]
   }
@@ -223,6 +210,24 @@ export class VideoTableAttributes {
 
   getCaptionAttributes () {
     return [ 'id', 'language', 'fileUrl', 'storage', 'filename', 'automaticallyGenerated', 'm3u8Filename', 'm3u8Url' ]
+  }
+
+  getStoryboardAttributes () {
+    return [
+      'id',
+      'filename',
+      'totalHeight',
+      'totalWidth',
+      'spriteHeight',
+      'spriteWidth',
+      'spriteDuration',
+      'fileUrl',
+      'cached',
+      'storage',
+      'videoId',
+      'createdAt',
+      'updatedAt'
+    ]
   }
 
   getActorAttributes () {
@@ -262,6 +267,7 @@ export class VideoTableAttributes {
       'type',
       'fileUrl',
       'cached',
+      'storage',
       'createdAt',
       'updatedAt'
     ]
@@ -305,6 +311,9 @@ export class VideoTableAttributes {
       'aspectRatio',
       'url',
       'commentsPolicy',
+      'recommendationScope',
+      'aiUsage',
+      'commercialContent',
       'downloadEnabled',
       'embedPrivacyPolicy',
       'waitTranscoding',
@@ -312,6 +321,9 @@ export class VideoTableAttributes {
       'publishedAt',
       'originallyPublishedAt',
       'inputFileUpdatedAt',
+      'remoteUpdatedAt',
+      'firstPublishedAt',
+      'sitemapContentUpdatedAt',
       'channelId',
       'createdAt',
       'updatedAt',

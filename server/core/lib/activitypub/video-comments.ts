@@ -1,7 +1,8 @@
+import { promiseMap } from '@peertube/peertube-core-utils'
 import { HttpStatusCode, VideoCommentPolicy } from '@peertube/peertube-models'
-import Bluebird from 'bluebird'
+import { CONFIG } from '@server/initializers/config.js'
 import { sanitizeAndCheckVideoCommentObject } from '../../helpers/custom-validators/activitypub/video-comments.js'
-import { logger } from '../../helpers/logger.js'
+import { createLogger } from '../../helpers/logger.js'
 import { ACTIVITY_PUB, CRAWL_REQUEST_CONCURRENCY } from '../../initializers/constants.js'
 import { VideoCommentModel } from '../../models/video/video-comment.js'
 import {
@@ -11,47 +12,74 @@ import {
   MVideoAccountLight,
   MVideoAccountLightBlacklistAllFiles
 } from '../../types/models/video/index.js'
-import { AutomaticTagger } from '../automatic-tags/automatic-tagger.js'
-import { setAndSaveCommentAutomaticTags } from '../automatic-tags/automatic-tags.js'
+import { createCommentAutomaticTagsJob } from '../automatic-tags/automatic-tags.js'
+import { isUrlHostMutedByServer } from '../blocklist.js'
 import { isRemoteVideoCommentAccepted } from '../moderation.js'
 import { Hooks } from '../plugins/hooks.js'
-import { shouldCommentBeHeldForReview } from '../video-comment.js'
+import { CommentHoldStatus, getCommentHoldStatus } from '../video-comment.js'
 import { fetchAP } from './activity.js'
 import { getOrCreateAPActor } from './actors/index.js'
 import { checkUrlsSameHost } from './url.js'
 import { canVideoBeFederated, getOrCreateAPVideo } from './videos/index.js'
-import { CONFIG } from '@server/initializers/config.js'
+
+const logger = createLogger()
 
 type ResolveThreadParams = {
   url: string
-  comments?: MCommentOwner[]
+  comments: MCommentOwner[]
   isVideo?: boolean
-  commentCreated?: boolean
+  commentCreated: boolean
 }
-type ResolveThreadResult = Promise<{ video: MVideoAccountLightBlacklistAllFiles, comment: MCommentOwnerVideo, commentCreated: boolean }>
+type ResolveThreadResult = Promise<{
+  video: MVideoAccountLightBlacklistAllFiles
+  comment: MCommentOwnerVideo
+  commentCreated: boolean
+  heldForAutoTags: boolean
+}>
 
 export async function addVideoComments (commentUrls: string[]) {
   if (CONFIG.VIDEO_COMMENTS.ACCEPT_REMOTE_COMMENTS !== true) return
 
-  return Bluebird.map(commentUrls, async commentUrl => {
-    try {
-      await resolveThread({ url: commentUrl, isVideo: false })
-    } catch (err) {
-      if (err.statusCode === HttpStatusCode.NOT_FOUND_404 || err.statusCode === HttpStatusCode.GONE_410) {
-        logger.debug(`Cannot resolve thread ${commentUrl} that does not exist anymore`, { err })
-        return
-      }
+  return promiseMap(commentUrls, async commentUrl => {
+    await logger.withContext([ commentUrl ], async () => {
+      try {
+        await resolveThread({ url: commentUrl, isVideo: false })
+      } catch (err) {
+        if (err.statusCode === HttpStatusCode.NOT_FOUND_404 || err.statusCode === HttpStatusCode.GONE_410) {
+          logger.debug(`Cannot resolve thread ${commentUrl} that does not exist anymore`, { err })
+          return
+        }
 
-      logger.info(`Cannot resolve thread ${commentUrl}`, { err })
-    }
+        logger.info(`Cannot resolve thread ${commentUrl}`, { err })
+      }
+    })
   }, { concurrency: CRAWL_REQUEST_CONCURRENCY })
 }
 
-export async function resolveThread (params: ResolveThreadParams): ResolveThreadResult {
-  const { url, isVideo } = params
+// Resolves a full AP comment thread starting from `url`, walking up the `inReplyTo` chain until it hits
+// either a comment already stored locally or the video the thread is attached to
+export async function resolveThread (params: { url: string, isVideo?: boolean }): ResolveThreadResult {
+  try {
+    return await resolveThreadInternal({ ...params, comments: [], commentCreated: false })
+  } catch (err) {
+    if (err.name !== 'SequelizeUniqueConstraintError') throw err
 
-  if (params.commentCreated === undefined) params.commentCreated = false
-  if (params.comments === undefined) params.comments = []
+    // Another activity (maybe processed by another process) created a comment of this thread at the same time
+    // The next attempt finds it in database
+    logger.debug('Cannot resolve thread %s because of a concurrent comment creation, retrying.', params.url, { err })
+
+    return resolveThreadInternal({ ...params, comments: [], commentCreated: false })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Private
+// ---------------------------------------------------------------------------
+
+// `params.comments` accumulates the chain: index 0 ends up being the comment `url` originally pointed to
+// and the last index is the comment directly replying to the video (the thread root)
+async function resolveThreadInternal (params: ResolveThreadParams): ResolveThreadResult {
+  const { url, isVideo } = params
 
   // If it is not a video, or if we don't know if it's a video, try to get the thread from DB
   if (isVideo === false || isVideo === undefined) {
@@ -72,10 +100,6 @@ export async function resolveThread (params: ResolveThreadParams): ResolveThread
   return resolveRemoteParentComment(params)
 }
 
-// ---------------------------------------------------------------------------
-// Private
-// ---------------------------------------------------------------------------
-
 async function resolveCommentFromDB (params: ResolveThreadParams) {
   const { url, comments, commentCreated } = params
 
@@ -84,14 +108,15 @@ async function resolveCommentFromDB (params: ResolveThreadParams) {
 
   let parentComments = comments.concat([ commentFromDatabase ])
 
-  // Speed up things and resolve directly the thread
+  // The rest of the thread above this comment is already in DB too: append it instead of re-fetching each ancestor from the remote instance
   if (commentFromDatabase.InReplyToVideoComment) {
     const data = await VideoCommentModel.listThreadParentComments({ comment: commentFromDatabase, order: 'DESC' })
 
     parentComments = parentComments.concat(data)
   }
 
-  return resolveThread({
+  // We know the video already, so skip straight to it instead of walking inReplyTo comment by comment
+  return resolveThreadInternal({
     url: commentFromDatabase.Video.url,
     comments: parentComments,
     isVideo: true,
@@ -101,13 +126,13 @@ async function resolveCommentFromDB (params: ResolveThreadParams) {
 
 // ---------------------------------------------------------------------------
 
+// Once the video is reached the whole chain is known and gets persisted root-first
 async function tryToResolveThreadFromVideo (params: ResolveThreadParams) {
   const { url, comments, commentCreated } = params
 
   // Maybe it's a reply to a video?
   // If yes, it's done: we resolved all the thread
-  const syncParam = { rates: true, shares: true, comments: false, refreshVideo: false }
-  const { video } = await getOrCreateAPVideo({ videoObject: url, syncParam })
+  const { video } = await getOrCreateAPVideo({ videoObject: url })
 
   if (video.isLocal() && !canVideoBeFederated(video)) {
     throw new Error('Cannot resolve thread of video that is not compatible with federation')
@@ -118,7 +143,13 @@ async function tryToResolveThreadFromVideo (params: ResolveThreadParams) {
   }
 
   let resultComment: MCommentOwnerVideo
+  // comments[0] is the comment the thread was resolved for: only its held status is reported back to the caller,
+  // the other comments in the array are ancestors synthesized to complete the thread
+  let resultCommentHeldForAutoTags = false
+
   if (comments.length !== 0) {
+    // Process root-first (comments.length - 1 down to 0): each comment needs its parent's real DB id for
+    // inReplyToCommentId/originCommentId, which only exists once the parent has been saved
     const firstReply = comments[comments.length - 1] as MCommentOwnerVideo
     firstReply.inReplyToCommentId = null
     firstReply.originCommentId = null
@@ -130,10 +161,23 @@ async function tryToResolveThreadFromVideo (params: ResolveThreadParams) {
       return undefined
     }
 
-    const firstReplyAutomaticTags = await getAutomaticTagsAndAssignReview(firstReply, video)
+    const { isNew: firstReplyIsNew, holdStatus: firstReplyHoldStatus } = await assignReviewIfNew(firstReply, video)
     comments[comments.length - 1] = await firstReply.save()
 
-    await setAndSaveCommentAutomaticTags({ comment: firstReply, automaticTags: firstReplyAutomaticTags })
+    // New comment: process auto tags
+    if (firstReplyIsNew) {
+      if (comments.length === 1) resultCommentHeldForAutoTags = firstReplyHoldStatus === 'held-for-auto-tags'
+
+      createCommentAutomaticTagsJob({
+        comment: firstReply,
+        moderation: firstReplyHoldStatus === 'held-for-auto-tags'
+          ? 'release-hold'
+          : 'none',
+        // Only the comment the thread was resolved for (comments[0]) must notify the video owner: the other ones
+        // are ancestors synthesized to complete the thread, not what the Create activity was actually about
+        notify: comments.length === 1
+      })
+    }
 
     for (let i = comments.length - 2; i >= 0; i--) {
       const comment = comments[i] as MCommentOwnerVideo
@@ -147,44 +191,67 @@ async function tryToResolveThreadFromVideo (params: ResolveThreadParams) {
         return undefined
       }
 
-      const automaticTags = await getAutomaticTagsAndAssignReview(comment, video)
+      const { isNew, holdStatus } = await assignReviewIfNew(comment, video)
 
       comments[i] = await comment.save()
 
-      await setAndSaveCommentAutomaticTags({ comment, automaticTags })
+      // New comment: process auto tags
+      if (isNew) {
+        if (i === 0) resultCommentHeldForAutoTags = holdStatus === 'held-for-auto-tags'
+
+        createCommentAutomaticTagsJob({
+          comment,
+          moderation: holdStatus === 'held-for-auto-tags'
+            ? 'release-hold'
+            : 'none',
+          // comments[0] is the comment the thread was resolved for: only it must notify the video owner
+          notify: i === 0
+        })
+      }
     }
 
     resultComment = comments[0] as MCommentOwnerVideo
   }
 
-  return { video, comment: resultComment, commentCreated }
+  return { video, comment: resultComment, commentCreated, heldForAutoTags: resultCommentHeldForAutoTags }
 }
 
-async function getAutomaticTagsAndAssignReview (comment: MComment, video: MVideoAccountLight) {
-  // Remote comment already exists in database or remote video -> we don't need to rebuild automatic tags
-  if (comment.id) return []
-
-  const ownerAccount = video.VideoChannel.Account
-
-  const automaticTags = await new AutomaticTagger().buildCommentsAutomaticTags({ ownerAccount, text: comment.text })
+// Assign the held for review status of the comment if it's a new one
+// `holdStatus` is only set for a new comment: an existing one keeps the status it already has in database
+// Automatic tags are built by a job, so a comment is held as soon as the account has a review policy
+// The job then releases it if the tags it ends up with don't match any of them
+async function assignReviewIfNew (comment: MComment, video: MVideoAccountLight): Promise<{
+  isNew: boolean
+  holdStatus?: CommentHoldStatus
+}> {
+  // Remote comment already exists in database -> we don't need to rebuild automatic tags
+  if (comment.id) return { isNew: false }
 
   // Third parties rely on origin, so if origin has the comment it's not held for review
-  if (video.isLocal() || comment.isLocal()) {
-    comment.heldForReview = await shouldCommentBeHeldForReview({ user: null, video, automaticTags })
-  } else {
-    comment.heldForReview = false
-  }
+  const holdStatus: CommentHoldStatus = video.isLocal() || comment.isLocal()
+    ? await getCommentHoldStatus({ user: null, video, holdIfAutoTagPolicy: true })
+    : 'not-held'
 
-  return automaticTags
+  comment.heldForReview = holdStatus !== 'not-held'
+
+  return { isNew: true, holdStatus }
 }
 
 // ---------------------------------------------------------------------------
 
+// Despite the name, this also resolves the original leaf/target comment on the first call, not just
+// its ancestors: it's the fallback once DB lookup and video resolution have both failed for `url`
 async function resolveRemoteParentComment (params: ResolveThreadParams) {
   const { url, comments } = params
 
+  // Guard against unbounded/malicious inReplyTo chains
   if (comments.length > ACTIVITY_PUB.MAX_RECURSION_COMMENTS) {
     throw new Error('Recursion limit reached when resolving a thread')
+  }
+
+  // For example: a non muted actor replying to a comment of a muted server, or comments crawled from a video
+  if (await isUrlHostMutedByServer(url)) {
+    throw new Error(`Cannot fetch remote comment ${url}: its server is muted by the instance`)
   }
 
   const { body } = await fetchAP<any>(url)
@@ -196,10 +263,12 @@ async function resolveRemoteParentComment (params: ResolveThreadParams) {
   const actorUrl = body.attributedTo
   if (!actorUrl && body.type !== 'Tombstone') throw new Error('Miss attributed to in comment')
 
+  // An actor hosted on another server can't author a comment on this one (identity spoofing guard)
   if (actorUrl && checkUrlsSameHost(url, actorUrl) !== true) {
     throw new Error(`Actor url ${actorUrl} has not the same host than the comment url ${url}`)
   }
 
+  // The fetched object must claim an id on the same host it was fetched from
   if (checkUrlsSameHost(body.id, url) !== true) {
     throw new Error(`Comment url ${url} host is different from the AP object id ${body.id}`)
   }
@@ -227,7 +296,7 @@ async function resolveRemoteParentComment (params: ResolveThreadParams) {
 
   logger.debug('Created remote comment %s', comment.url, { comment })
 
-  return resolveThread({
+  return resolveThreadInternal({
     url: body.inReplyTo,
     comments: comments.concat([ comment ]),
     commentCreated: true

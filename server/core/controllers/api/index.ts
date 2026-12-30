@@ -1,5 +1,5 @@
 import { HttpStatusCode } from '@peertube/peertube-models'
-import { logger } from '@server/helpers/logger.js'
+import { createLogger } from '@server/helpers/logger.js'
 import cors from 'cors'
 import express from 'express'
 import { abuseRouter } from './abuse.js'
@@ -16,6 +16,7 @@ import { oauthClientsRouter } from './oauth-clients.js'
 import { overviewsRouter } from './overviews.js'
 import { playerSettingsRouter } from './player-settings.js'
 import { pluginRouter } from './plugins.js'
+import { recommendationsRouter } from './recommendations/index.js'
 import { runnersRouter } from './runners/index.js'
 import { searchRouter } from './search/index.js'
 import { serverRouter } from './server/index.js'
@@ -26,12 +27,13 @@ import { videoPlaylistRouter } from './video-playlist.js'
 import { videosRouter } from './videos/index.js'
 import { watchedWordsRouter } from './watched-words.js'
 
+const logger = createLogger()
+
 const apiRouter = express.Router()
 
 apiRouter.use(cors({
   origin: '*',
-  exposedHeaders: 'Retry-After',
-  credentials: true
+  exposedHeaders: 'Retry-After'
 }))
 
 apiRouter.use('/server', serverRouter)
@@ -49,6 +51,7 @@ apiRouter.use('/jobs', jobsRouter)
 apiRouter.use('/metrics', metricsRouter)
 apiRouter.use('/search', searchRouter)
 apiRouter.use('/overviews', overviewsRouter)
+apiRouter.use('/recommendations', recommendationsRouter)
 apiRouter.use('/player-settings', playerSettingsRouter)
 apiRouter.use('/plugins', pluginRouter)
 apiRouter.use('/custom-pages', customPageRouter)

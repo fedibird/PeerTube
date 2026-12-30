@@ -1,6 +1,6 @@
 import { CdkStepperModule } from '@angular/cdk/stepper'
 import { CommonModule } from '@angular/common'
-import { booleanAttribute, Component, inject, input, numberAttribute, OnInit, output } from '@angular/core'
+import { booleanAttribute, Component, inject, input, numberAttribute, OnInit, output, ChangeDetectionStrategy } from '@angular/core'
 import { FormControl, FormGroup, FormsModule, ReactiveFormsModule } from '@angular/forms'
 import { ServerService, ThemeService } from '@app/core'
 import { HEX_COLOR_CODE_VALIDATOR } from '@app/shared/form-validators/common-validators'
@@ -11,6 +11,7 @@ import {
   FormReactiveErrorsTyped,
   FormReactiveMessagesTyped
 } from '@app/shared/form-validators/form-validator.model'
+import { AdminConfigService } from '@app/shared/shared-admin/admin-config.service'
 import { FormReactiveService } from '@app/shared/shared-forms/form-reactive.service'
 import { PeertubeColorPickerComponent } from '@app/shared/shared-forms/peertube-color-picker.component'
 import { ImageInputComponent } from '@app/shared/shared-forms/image-input.component'
@@ -31,6 +32,7 @@ export type FormEditInfo = FormDefaultTyped<Form>
   selector: 'my-admin-config-wizard-edit-info',
   templateUrl: './admin-config-wizard-edit-info.component.html',
   styleUrls: [ './admin-config-wizard-edit-info.component.scss', '../shared/admin-config-wizard-modal-common.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     CommonModule,
     FormsModule,
@@ -39,12 +41,14 @@ export type FormEditInfo = FormDefaultTyped<Form>
     CdkStepperModule,
     ButtonComponent,
     ImageInputComponent
-  ]
+  ],
+  providers: [ AdminConfigService ]
 })
 export class AdminConfigWizardEditInfoComponent implements OnInit {
   private server = inject(ServerService)
   private formReactiveService = inject(FormReactiveService)
   private themeService = inject(ThemeService)
+  private adminConfigService = inject(AdminConfigService)
 
   readonly currentStep = input.required({ transform: numberAttribute })
   readonly totalSteps = input.required({ transform: numberAttribute })
@@ -60,6 +64,15 @@ export class AdminConfigWizardEditInfoComponent implements OnInit {
 
   ngOnInit () {
     this.buildForm()
+
+    // The HTML config short description is translated in the language of the interface
+    this.adminConfigService.getCustomConfig()
+      .subscribe(customConfig => {
+        const control = this.form.controls.shortDescription
+        if (control.dirty) return
+
+        control.setValue(customConfig.instance.shortDescription)
+      })
 
     const avatar = findAppropriateImage(this.server.getHTMLConfig().instance.avatars, 128)
     if (avatar) {

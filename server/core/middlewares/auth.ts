@@ -1,11 +1,15 @@
 import { HttpStatusCode, HttpStatusCodeType, ServerErrorCodeType } from '@peertube/peertube-models'
-import { getAccessToken } from '@server/lib/auth/oauth-model.js'
+import { getAccessToken } from '@server/lib/auth/oauth-token.js'
+import { runInDbContextOfUser } from '@server/lib/database-replicas/db-context.js'
+import { UpdateTokenSessionScheduler } from '@server/lib/schedulers/update-token-session-scheduler.js'
 import { RunnerModel } from '@server/models/runner/runner.js'
 import express from 'express'
 import { Socket } from 'socket.io'
-import { logger } from '../helpers/logger.js'
-import { handleOAuthAuthenticate } from '../lib/auth/oauth.js'
-import { UpdateTokenSessionScheduler } from '@server/lib/schedulers/update-token-session-scheduler.js'
+import { addLoggerContextTags, createLogger } from '../helpers/logger.js'
+import { CONFIG } from '../initializers/config.js'
+import { handleOAuthAuthenticate } from '../lib/auth/oauth-handlers.js'
+
+const logger = createLogger()
 
 export function authenticate (req: express.Request, res: express.Response, next: express.NextFunction) {
   handleOAuthAuthenticate(req, res)
@@ -19,7 +23,12 @@ export function authenticate (req: express.Request, res: express.Response, next:
         lastActivityDevice: req.header('user-agent')
       })
 
-      return next()
+      // A global middleware create the context
+      if (CONFIG.LOG.TAG_REQUESTS) addLoggerContextTags(token.User.username)
+
+      // Database read replicas need the user
+      // allowReplica will be set to `true` in later middlewares/controllers, if needed (allow-list)
+      return runInDbContextOfUser(token.User.id, () => next())
     })
     .catch(err => {
       logger.info('Cannot authenticate.', { err })
@@ -63,7 +72,29 @@ export function optionalAuthenticate (req: express.Request, res: express.Respons
   return next()
 }
 
-export function authenticateOrFail (options: {
+export function authenticatePromise (options: {
+  req: express.Request
+  res: express.Response
+}) {
+  const { req, res } = options
+
+  return new Promise<boolean>(resolve => {
+    // Already authenticated? (or tried to)
+    if (res.locals.oauth?.token.User) return resolve(true)
+
+    if (res.locals.authenticated === false || !req.header('authorization')) {
+      return resolve(false)
+    }
+
+    authenticate(req, res, () => {
+      if (res.locals.oauth?.token.User) return resolve(true)
+
+      resolve(false)
+    })
+  })
+}
+
+export async function authenticateOrFail (options: {
   req: express.Request
   res: express.Response
   errorMessage?: string
@@ -72,24 +103,14 @@ export function authenticateOrFail (options: {
 }) {
   const { req, res, errorMessage = req.t('Authentication is required'), errorStatus = HttpStatusCode.UNAUTHORIZED_401, errorType } = options
 
-  return new Promise<boolean>(resolve => {
-    // Already authenticated? (or tried to)
-    if (res.locals.oauth?.token.User) return resolve(true)
+  const authenticated = await authenticatePromise({ req, res })
 
-    if (res.locals.authenticated === false || !req.header('authorization')) {
-      res.fail({ status: errorStatus, type: errorType, message: errorMessage })
+  if (!authenticated) {
+    res.fail({ status: errorStatus, type: errorType, message: errorMessage })
+    return false
+  }
 
-      return resolve(false)
-    }
-
-    authenticate(req, res, () => {
-      if (res.locals.oauth?.token.User) return resolve(true)
-
-      res.fail({ status: errorStatus, type: errorType, message: errorMessage })
-
-      resolve(false)
-    })
-  })
+  return true
 }
 
 // ---------------------------------------------------------------------------

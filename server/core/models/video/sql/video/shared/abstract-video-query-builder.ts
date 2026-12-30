@@ -4,8 +4,8 @@ import { Sequelize } from 'sequelize'
 import validator from 'validator'
 import { AbstractRunQuery } from '../../../../shared/abstract-run-query.js'
 import { createSafeIn } from '../../../../shared/index.js'
-import { VideoTableAttributes } from './video-table-attributes.js'
 import { TableAttributeOptions } from './table-attributes-options.model.js'
+import { VideoTableAttributes } from './video-table-attributes.js'
 
 /**
  * Abstract builder to create SQL query and fetch video models
@@ -116,7 +116,21 @@ export class AbstractVideoQueryBuilder extends AbstractRunQuery {
     }
   }
 
-  protected includeWebVideoFiles () {
+  protected includeCaptionLanguagesJSON () {
+    this.addJoin(
+      `LEFT JOIN LATERAL (` +
+        `SELECT json_agg("language" ORDER BY "language") AS "languages" FROM "videoCaption" WHERE "videoId" = "video"."id"` +
+        `) AS "CaptionLanguagesJSON" ON TRUE`
+    )
+
+    this.attributes = {
+      ...this.attributes,
+
+      '"CaptionLanguagesJSON"."languages"': '"CaptionLanguagesJSON"'
+    }
+  }
+
+  protected includeWebVideoFiles (includeInfohashes: boolean) {
     this.addJoin('LEFT JOIN "videoFile" AS "VideoFiles" ON "VideoFiles"."videoId" = "video"."id"')
 
     this.attributes = {
@@ -124,9 +138,11 @@ export class AbstractVideoQueryBuilder extends AbstractRunQuery {
 
       ...this.buildAttributesObject('VideoFiles', this.tables.getFileAttributes())
     }
+
+    if (includeInfohashes) this.includeFileInfohashJSONJoin('VideoFiles')
   }
 
-  protected includeStreamingPlaylistFiles () {
+  protected includeStreamingPlaylistFiles (includeInfohashes: boolean) {
     this.addJoin(
       'LEFT JOIN "videoStreamingPlaylist" AS "VideoStreamingPlaylists" ON "VideoStreamingPlaylists"."videoId" = "video"."id"'
     )
@@ -141,6 +157,44 @@ export class AbstractVideoQueryBuilder extends AbstractRunQuery {
 
       ...this.buildAttributesObject('VideoStreamingPlaylists', this.tables.getStreamingPlaylistAttributes()),
       ...this.buildAttributesObject('VideoStreamingPlaylists->VideoFiles', this.tables.getFileAttributes())
+    }
+
+    if (includeInfohashes) {
+      this.includeFileInfohashJSONJoin('VideoStreamingPlaylists->VideoFiles')
+      this.includePlaylistInfohashesJSON()
+    }
+  }
+
+  private includePlaylistInfohashesJSON () {
+    this.addJoin(
+      `LEFT JOIN LATERAL (` +
+        `SELECT json_agg(ENCODE("infohash", 'hex')) AS "infohashes" ` +
+        `FROM "videoInfohash" WHERE "videoStreamingPlaylistId" = "VideoStreamingPlaylists"."id"` +
+        `) AS "VideoStreamingPlaylists->InfohashesJSON" ON TRUE`
+    )
+
+    this.attributes = {
+      ...this.attributes,
+
+      '"VideoStreamingPlaylists->InfohashesJSON"."infohashes"': '"VideoStreamingPlaylists.InfohashesJSON"'
+    }
+  }
+
+  private includeFileInfohashJSONJoin (prefix: string) {
+    const alias = `${prefix}->InfohashJSON`
+    const flatPrefix = prefix.replace(/->/g, '.')
+
+    this.addJoin(
+      `LEFT JOIN LATERAL (` +
+        `SELECT json_agg(ENCODE("infohash", 'hex')) AS "infoHash" ` +
+        `FROM "videoInfohash" WHERE "videoFileId" = "${prefix}"."id"` +
+        `) AS "${alias}" ON TRUE`
+    )
+
+    this.attributes = {
+      ...this.attributes,
+
+      [`"${alias}"."infoHash"`]: `"${flatPrefix}.InfohashJSON"`
     }
   }
 
@@ -175,18 +229,20 @@ export class AbstractVideoQueryBuilder extends AbstractRunQuery {
   }
 
   protected includeTags () {
+    const attributes = this.buildJSONAttributes('tag', this.tables.getTagAttributes())
+
     this.addJoin(
-      'LEFT OUTER JOIN (' +
-        '"videoTag" AS "Tags->VideoTagModel" INNER JOIN "tag" AS "Tags" ON "Tags"."id" = "Tags->VideoTagModel"."tagId"' +
-        ') ' +
-        'ON "video"."id" = "Tags->VideoTagModel"."videoId"'
+      `LEFT JOIN LATERAL (` +
+        `SELECT json_agg(jsonb_build_object(${attributes}) ORDER BY "tag"."name" ASC) AS "tags" ` +
+        `FROM "videoTag" INNER JOIN "tag" ON "tag"."id" = "videoTag"."tagId" ` +
+        `WHERE "videoTag"."videoId" = "video"."id"` +
+        `) AS "TagsJSON" ON TRUE`
     )
 
     this.attributes = {
       ...this.attributes,
 
-      ...this.buildAttributesObject('Tags', this.tables.getTagAttributes()),
-      ...this.buildAttributesObject('Tags->VideoTagModel', this.tables.getVideoTagAttributes())
+      '"TagsJSON"."tags"': '"TagsJSON"'
     }
   }
 
@@ -253,15 +309,19 @@ export class AbstractVideoQueryBuilder extends AbstractRunQuery {
   }
 
   protected includeLiveSchedules () {
+    const attributes = this.buildJSONAttributes('videoLiveSchedule', this.tables.getLiveScheduleAttributes())
+
     this.addJoin(
-      'LEFT OUTER JOIN "videoLiveSchedule" AS "VideoLive->VideoLiveSchedules" ' +
-        'ON "VideoLive->VideoLiveSchedules"."liveVideoId" = "VideoLive"."id"'
+      `LEFT JOIN LATERAL (` +
+        `SELECT json_agg(jsonb_build_object(${attributes}) ORDER BY "videoLiveSchedule"."id" ASC) AS "schedules" ` +
+        `FROM "videoLiveSchedule" WHERE "videoLiveSchedule"."liveVideoId" = "VideoLive"."id"` +
+        `) AS "VideoLive->LiveSchedulesJSON" ON TRUE`
     )
 
     this.attributes = {
       ...this.attributes,
 
-      ...this.buildAttributesObject('VideoLive->VideoLiveSchedules', this.tables.getLiveScheduleAttributes())
+      '"VideoLive->LiveSchedulesJSON"."schedules"': '"VideoLive.LiveSchedulesJSON"'
     }
   }
 
@@ -296,18 +356,20 @@ export class AbstractVideoQueryBuilder extends AbstractRunQuery {
   }
 
   protected includeTrackers () {
+    const attributes = this.buildJSONAttributes('tracker', this.tables.getTrackerAttributes())
+
     this.addJoin(
-      'LEFT OUTER JOIN (' +
-        '"videoTracker" AS "Trackers->VideoTrackerModel" ' +
-        'INNER JOIN "tracker" AS "Trackers" ON "Trackers"."id" = "Trackers->VideoTrackerModel"."trackerId"' +
-        ') ON "video"."id" = "Trackers->VideoTrackerModel"."videoId"'
+      `LEFT JOIN LATERAL (` +
+        `SELECT json_agg(jsonb_build_object(${attributes})) AS "trackers" ` +
+        `FROM "videoTracker" INNER JOIN "tracker" ON "tracker"."id" = "videoTracker"."trackerId" ` +
+        `WHERE "videoTracker"."videoId" = "video"."id"` +
+        `) AS "TrackersJSON" ON TRUE`
     )
 
     this.attributes = {
       ...this.attributes,
 
-      ...this.buildAttributesObject('Trackers', this.tables.getTrackerAttributes()),
-      ...this.buildAttributesObject('Trackers->VideoTrackerModel', this.tables.getVideoTrackerAttributes())
+      '"TrackersJSON"."trackers"': '"TrackersJSON"'
     }
   }
 
@@ -336,6 +398,18 @@ export class AbstractVideoQueryBuilder extends AbstractRunQuery {
     }
   }
 
+  protected includeStoryboard () {
+    this.addJoin(
+      'LEFT OUTER JOIN "storyboard" AS "Storyboard" ON "video"."id" = "Storyboard"."videoId"'
+    )
+
+    this.attributes = {
+      ...this.attributes,
+
+      ...this.buildAttributesObject('Storyboard', this.tables.getStoryboardAttributes())
+    }
+  }
+
   protected buildActorInclude (prefixKey: string) {
     return this.buildAttributesObject(prefixKey, this.tables.getActorAttributes())
   }
@@ -346,6 +420,10 @@ export class AbstractVideoQueryBuilder extends AbstractRunQuery {
 
   protected buildServerInclude (prefixKey: string) {
     return this.buildAttributesObject(prefixKey, this.tables.getServerAttributes())
+  }
+
+  protected buildJSONAttributes (tableName: string, attributeKeys: string[]) {
+    return attributeKeys.map(attr => `'${attr}', "${tableName}"."${attr}"`).join(', ')
   }
 
   protected buildAttributesObject (prefixKey: string, attributeKeys: string[]) {

@@ -371,6 +371,36 @@ describe('Test live', function () {
       }
     })
 
+    it('Should not duplicate a live that has multiple schedules', async function () {
+      const schedules = [
+        { startAt: new Date(Date.now() + 3600000).toISOString() },
+        { startAt: new Date(Date.now() + 7200000).toISOString() }
+      ]
+
+      await servers[0].live.update({ videoId: liveVideoUUID, fields: { schedules } })
+      await waitJobs(servers)
+
+      const handle = servers[0].store.channel.name + '@' + servers[0].store.channel.host
+
+      for (const server of servers) {
+        for (const sort of [ '-publishedAt', '-trending' ]) {
+          const { total, data } = await server.videos.list({ includeScheduledLive: true, sort })
+
+          expect(total).to.equal(1)
+          expect(data).to.have.lengthOf(1)
+          expect(data[0].uuid).to.equal(liveVideoUUID)
+          expect(data[0].liveSchedules).to.have.lengthOf(2)
+        }
+
+        {
+          const { total, data } = await server.videos.listByChannel({ handle, includeScheduledLive: true })
+
+          expect(total).to.equal(1)
+          expect(data).to.have.lengthOf(1)
+        }
+      }
+    })
+
     it('Should not list scheduled lives of the past', async function () {
       const newSchedule = new Date(Date.now() - 1).toISOString()
 
@@ -519,23 +549,27 @@ describe('Test live', function () {
       await testFfmpegStreamError(command, true)
     })
 
-    it('Should succeed with the correct params', async function () {
+    it('Should succeed with the correct params and list the live', async function () {
       this.timeout(60000)
 
       const command = sendRTMPStream({ rtmpBaseUrl: rtmpUrl + '/live', streamKey: liveVideo.streamKey })
-      await testFfmpegStreamError(command, false)
-    })
 
-    it('Should list this live now someone stream into it', async function () {
-      for (const server of servers) {
-        const { total, data } = await server.videos.list()
+      try {
+        await waitUntilLivePublishedOnAllServers(servers, liveVideo.uuid)
 
-        expect(total).to.equal(1)
-        expect(data).to.have.lengthOf(1)
+        for (const server of servers) {
+          const { total, data } = await server.videos.list()
 
-        const video = data[0]
-        expect(video.name).to.equal('user live')
-        expect(video.isLive).to.be.true
+          expect(total).to.equal(1)
+          expect(data).to.have.lengthOf(1)
+
+          const video = data[0]
+          expect(video.name).to.equal('user live')
+          expect(video.isLive).to.be.true
+        }
+      } finally {
+        // Don't leak the ffmpeg process in the next tests if an assertion above failed
+        await stopFfmpeg(command)
       }
     })
 
@@ -559,6 +593,20 @@ describe('Test live', function () {
       await servers[0].users.banUser({ userId })
 
       const command = sendRTMPStream({ rtmpBaseUrl: rtmpUrl + '/live', streamKey: liveVideo.streamKey })
+      await testFfmpegStreamError(command, true)
+    })
+
+    it('Should stop the stream of the owner when blocking them', async function () {
+      this.timeout(120000)
+
+      const { token, userId, userChannelId } = await servers[0].users.generate('user_streaming_blocked')
+      liveVideo = await createLiveWrapper(token, userChannelId)
+
+      const command = sendRTMPStream({ rtmpBaseUrl: rtmpUrl + '/live', streamKey: liveVideo.streamKey })
+      await commands[0].waitUntilPublished({ videoId: liveVideo.uuid })
+
+      await servers[0].users.banUser({ userId })
+
       await testFfmpegStreamError(command, true)
     })
 
@@ -667,7 +715,7 @@ describe('Test live', function () {
       const video = await servers[0].videos.get({ id: liveVideoId })
 
       const masterPlaylist = video.streamingPlaylists[0].playlistUrl
-      const probe = await ffprobePromise(masterPlaylist)
+      const probe = await ffprobePromise(masterPlaylist, { disableFormatWhitelist: true })
 
       const bitrates = probe.streams.map(s => parseInt(s.tags.variant_bitrate))
       for (const bitrate of bitrates) {

@@ -47,8 +47,44 @@ async function register ({
   }
 
   {
+    // Simulate a live moderation plugin, that analyzes live segments and blacklists the live if needed
+    const blacklistedLives = new Set()
+
+    registerHook({
+      target: 'action:live.video.segment.created',
+      handler: async ({ video, segmentPath, playlistId }) => {
+        if (video.name !== 'live to blacklist by plugin') return
+        if (blacklistedLives.has(video.uuid)) return
+
+        const probe = await peertubeHelpers.videos.ffprobe(segmentPath)
+        const videoStream = probe.streams.find(s => s.codec_type === 'video')
+        if (!videoStream) return
+
+        blacklistedLives.add(video.uuid)
+
+        logger.info(
+          'Live segment of playlist %s of %s has a %dx%d video stream, blacklisting it.',
+          playlistId,
+          video.uuid,
+          videoStream.width,
+          videoStream.height
+        )
+
+        await peertubeHelpers.moderation.blacklistVideo({
+          videoIdOrUUID: video.uuid,
+          createOptions: { reason: 'forbidden live content', unfederate: true }
+        })
+      }
+    })
+  }
+
+  {
     const serverActor = await peertubeHelpers.server.getServerActor()
     logger.info('server actor name is %s', serverActor.preferredUsername)
+  }
+
+  {
+    logger.info('process role is %s', peertubeHelpers.server.getProcessRole())
   }
 
   {
@@ -110,6 +146,16 @@ async function register ({
       })
     })
 
+    router.delete('/user/:id', async (req, res) => {
+      try {
+        await peertubeHelpers.user.removeUser(parseInt(req.params.id))
+      } catch (err) {
+        return res.sendStatus(400)
+      }
+
+      return res.sendStatus(204)
+    })
+
     router.get('/user', async (req, res) => {
       const user = await peertubeHelpers.user.getAuthUser(res)
       if (!user) return res.sendStatus(404)
@@ -142,6 +188,30 @@ async function register ({
       return res.json(result)
     })
 
+    router.get('/with-file/:videoId/:fileId', async (req, res) => {
+      const { existsSync } = require('fs')
+
+      try {
+        const result = await peertubeHelpers.videos.withFile(
+          { videoId: req.params.videoId, videoFileId: parseInt(req.params.fileId) },
+          async path => {
+            const probe = await peertubeHelpers.videos.ffprobe(path)
+
+            return {
+              path,
+              streamsLength: probe.streams.length,
+              existsDuringCallback: existsSync(path)
+            }
+          }
+        )
+
+        return res.json({ ...result, existsAfterCallback: existsSync(result.path) })
+      } catch (err) {
+        logger.error('Error in with-file.', { err })
+        return res.sendStatus(404)
+      }
+    })
+
     router.post('/send-notification', async (req, res) => {
       peertubeHelpers.socket.sendNotification(req.body.userId, {
         type: 1,
@@ -156,6 +226,26 @@ async function register ({
       peertubeHelpers.socket.sendVideoLiveNewState(video)
 
       return res.sendStatus(201)
+    })
+
+    router.post('/send-email', async (req, res) => {
+      await peertubeHelpers.email.createJob({
+        to: { email: req.body.to, language: 'en' },
+        subject: req.body.subject,
+        title: req.body.title,
+        text: req.body.text
+      })
+
+      return res.sendStatus(201)
+    })
+
+    router.post('/update-video/:id', async (req, res) => {
+      await peertubeHelpers.videos.updateVideo({
+        videoId: req.params.id,
+        attributes: req.body
+      })
+
+      return res.sendStatus(204)
     })
   }
 

@@ -1,3 +1,4 @@
+import { buildLikeSearch } from '@server/models/shared/query.js'
 import { forceNumber, hasUserRight, sortBy, USER_ROLE_LABELS } from '@peertube/peertube-core-utils'
 import {
   AbuseState,
@@ -9,12 +10,14 @@ import {
   UserRole,
   VideoChannelCollaboratorState,
   VideoPlaylistType,
+  type BooleanBothQuery,
   type NSFWPolicyType,
   type UserAdminFlagType,
   type UserNewFeatureInfoType,
-  type UserRoleType
+  type UserRoleType,
+  type VideoAIUsageType
 } from '@peertube/peertube-models'
-import { isNSFWFlagsValid } from '@server/helpers/custom-validators/videos.js'
+import { isNSFWFlagsValid, isVideoAIUsageArrayValid } from '@server/helpers/custom-validators/videos.js'
 import { englishLanguage } from '@server/helpers/i18n.js'
 import { CONFIG } from '@server/initializers/config.js'
 import { TokensCache } from '@server/lib/auth/tokens-cache.js'
@@ -23,12 +26,13 @@ import {
   MChannelFormattable,
   MMyUserFormattable,
   MUser,
+  MUserAccountUrl,
   MUserDefault,
   MUserFormattable,
   MUserNotifSettingChannelDefault,
   MUserWithNotificationSetting
 } from '@server/types/models/index.js'
-import { col, FindOptions, fn, literal, Op, QueryTypes, ScopeOptions, where, WhereOptions } from 'sequelize'
+import { col, FindOptions, fn, literal, Op, QueryTypes, ScopeOptions, Transaction, where, WhereOptions } from 'sequelize'
 import {
   AfterDestroy,
   AfterUpdate,
@@ -62,7 +66,9 @@ import {
   isUserNSFWPolicyValid,
   isUserP2PEnabledValid,
   isUserRoleValid,
+  isUserVideoCategories,
   isUserVideoLanguages,
+  isUserVideoLive,
   isUserVideoQuotaDailyValid,
   isUserVideoQuotaValid,
   isUserVideosHistoryEnabledValid
@@ -243,12 +249,29 @@ type WhereUserIdScopeOptions = { whereUserId?: '$userId' | '"UserModel"."id"' }
   tableName: 'user',
   indexes: [
     {
+      name: 'user_lower_username',
+      fields: [ fn('lower', col('username')) ]
+    },
+    {
+      name: 'user_lower_email',
+      fields: [ fn('lower', col('email')) ]
+    },
+    {
       fields: [ 'username' ],
       unique: true
     },
     {
       fields: [ 'email' ],
       unique: true
+    },
+    {
+      fields: [ 'pluginAuth', 'pluginAuthExternalId' ],
+      unique: true,
+      where: {
+        pluginAuthExternalId: {
+          [Op.ne]: null
+        }
+      }
     }
   ]
 })
@@ -307,6 +330,12 @@ export class UserModel extends SequelizeModel<UserModel> {
   declare nsfwFlagsWarned: number
 
   @AllowNull(false)
+  @Default([])
+  @Is('UserAIUsagesHidden', value => throwIfNotValid(value, isVideoAIUsageArrayValid, 'AI usages hidden'))
+  @Column(DataType.ARRAY(DataType.INTEGER))
+  declare aiUsagesHidden: VideoAIUsageType[]
+
+  @AllowNull(false)
   @Is('p2pEnabled', value => throwIfNotValid(value, isUserP2PEnabledValid, 'P2P enabled'))
   @Column
   declare p2pEnabled: boolean
@@ -347,6 +376,18 @@ export class UserModel extends SequelizeModel<UserModel> {
   @Is('UserVideoLanguages', value => throwIfNotValid(value, isUserVideoLanguages, 'video languages'))
   @Column(DataType.ARRAY(DataType.STRING))
   declare videoLanguages: string[]
+
+  @AllowNull(true)
+  @Default(null)
+  @Is('UserVideoCategories', value => throwIfNotValid(value, isUserVideoCategories, 'video categories'))
+  @Column(DataType.ARRAY(DataType.INTEGER))
+  declare videoCategories: number[]
+
+  @AllowNull(false)
+  @Default('both')
+  @Is('UserVideoLive', value => throwIfNotValid(value, isUserVideoLive, 'video live'))
+  @Column(DataType.STRING)
+  declare videoLive: BooleanBothQuery
 
   @AllowNull(false)
   @Default(UserAdminFlag.NONE)
@@ -423,6 +464,13 @@ export class UserModel extends SequelizeModel<UserModel> {
   @Column
   declare pluginAuth: string
 
+  // Stable identifier of this user at the plugin's identity provider (OIDC `sub` claim, SAML `NameID`...)
+  // Scoped by `pluginAuth`. Nullable so it can stay unset for local accounts and for plugins that don't send it
+  @AllowNull(true)
+  @Default(null)
+  @Column(DataType.STRING(255))
+  declare pluginAuthExternalId: string
+
   @AllowNull(false)
   @Default(DataType.UUIDV4)
   @IsUUID(4)
@@ -433,11 +481,6 @@ export class UserModel extends SequelizeModel<UserModel> {
   @Default(null)
   @Column
   declare lastLoginDate: Date
-
-  @AllowNull(false)
-  @Default(false)
-  @Column
-  declare emailPublic: boolean
 
   @AllowNull(true)
   @Default(null)
@@ -534,12 +577,12 @@ export class UserModel extends SequelizeModel<UserModel> {
         [Op.or]: [
           {
             email: {
-              [Op.iLike]: '%' + search + '%'
+              [Op.iLike]: buildLikeSearch(search)
             }
           },
           {
             username: {
-              [Op.iLike]: '%' + search + '%'
+              [Op.iLike]: buildLikeSearch(search)
             }
           }
         ]
@@ -683,6 +726,25 @@ export class UserModel extends SequelizeModel<UserModel> {
     return UserModel.findByPk(id)
   }
 
+  static loadByIdWithAccountUrl (id: number): Promise<MUserAccountUrl> {
+    return UserModel.unscoped().findByPk(id, {
+      include: [
+        {
+          attributes: [ 'id' ],
+          model: AccountModel.unscoped(),
+          required: true,
+          include: [
+            {
+              attributes: [ 'id', 'url' ],
+              model: ActorModel.unscoped(),
+              required: true
+            }
+          ]
+        }
+      ]
+    })
+  }
+
   static loadByIdWithChannels (id: number, withStats = false): Promise<MUserDefault> {
     const scopes: (string | ScopeOptions)[] = [ ScopeNames.WITH_VIDEO_CHANNELS ]
 
@@ -732,6 +794,17 @@ export class UserModel extends SequelizeModel<UserModel> {
     return UserModel.findAll(query)
   }
 
+  static loadByPluginAuthExternalId (pluginAuth: string, pluginAuthExternalId: string): Promise<MUserDefault> {
+    const query = {
+      where: {
+        pluginAuth,
+        pluginAuthExternalId
+      }
+    }
+
+    return UserModel.findOne(query)
+  }
+
   static loadByPendingEmailCaseInsensitive (pendingEmail: string): Promise<MUserDefault[]> {
     const query = {
       where: where(
@@ -744,7 +817,7 @@ export class UserModel extends SequelizeModel<UserModel> {
     return UserModel.findAll(query)
   }
 
-  static loadByUsernameOrEmailCaseInsensitive (usernameOrEmail: string): Promise<MUserDefault[]> {
+  static listByUsernameOrEmailCaseInsensitive (usernameOrEmail: string): Promise<MUserDefault[]> {
     const query = {
       where: {
         [Op.or]: [
@@ -837,7 +910,7 @@ export class UserModel extends SequelizeModel<UserModel> {
     })
   }
 
-  static loadByAccountId (accountId: number): Promise<MUserDefault> {
+  static loadByAccountId (accountId: number, transaction?: Transaction): Promise<MUserDefault> {
     const query = {
       include: [
         {
@@ -847,7 +920,8 @@ export class UserModel extends SequelizeModel<UserModel> {
             id: accountId
           }
         }
-      ]
+      ],
+      transaction
     }
 
     return UserModel.findOne(query)
@@ -939,12 +1013,12 @@ export class UserModel extends SequelizeModel<UserModel> {
       `WHERE "account"."userId" = ${whereUserId} ${andWhere}`
 
     const webVideoFiles = 'SELECT "videoFile"."size" AS "size", "video"."id" AS "videoId" FROM "videoFile" ' +
-      'INNER JOIN "video" ON "videoFile"."videoId" = "video"."id" AND "video"."isLive" IS FALSE ' +
+      'INNER JOIN "video" ON "videoFile"."videoId" = "video"."id" AND "video"."isLive" = false ' +
       videoChannelJoin
 
     const hlsFiles = 'SELECT "videoFile"."size" AS "size", "video"."id" AS "videoId" FROM "videoFile" ' +
       'INNER JOIN "videoStreamingPlaylist" ON "videoFile"."videoStreamingPlaylistId" = "videoStreamingPlaylist".id ' +
-      'INNER JOIN "video" ON "videoStreamingPlaylist"."videoId" = "video"."id" AND "video"."isLive" IS FALSE ' +
+      'INNER JOIN "video" ON "videoStreamingPlaylist"."videoId" = "video"."id" AND "video"."isLive" = false ' +
       videoChannelJoin
 
     const sizeSelect = onlyMaxResolution
@@ -1008,7 +1082,7 @@ export class UserModel extends SequelizeModel<UserModel> {
     const query = {
       where: {
         username: {
-          [Op.like]: `%${search}%`
+          [Op.like]: buildLikeSearch(search)
         }
       },
       limit: 10
@@ -1052,7 +1126,6 @@ export class UserModel extends SequelizeModel<UserModel> {
       theme: getThemeOrDefault(this.theme, DEFAULT_INSTANCE_THEME_NAME),
 
       pendingEmail: this.pendingEmail,
-      emailPublic: this.emailPublic,
       emailVerified: this.emailVerified,
 
       nsfwPolicy: this.nsfwPolicy,
@@ -1073,6 +1146,8 @@ export class UserModel extends SequelizeModel<UserModel> {
         ? this.nsfwFlagsBlurred
         : NSFWFlag.NONE,
 
+      aiUsagesHidden: this.aiUsagesHidden,
+
       p2pEnabled: this.p2pEnabled,
 
       videosHistoryEnabled: this.videosHistoryEnabled,
@@ -1080,6 +1155,8 @@ export class UserModel extends SequelizeModel<UserModel> {
       autoPlayNextVideo: this.autoPlayNextVideo,
       autoPlayNextVideoPlaylist: this.autoPlayNextVideoPlaylist,
       videoLanguages: this.videoLanguages,
+      videoCategories: this.videoCategories,
+      videoLive: this.videoLive,
 
       language: this.language,
 
@@ -1171,6 +1248,11 @@ export class UserModel extends SequelizeModel<UserModel> {
   }
 
   formatChannel (channel: MChannelFormattable) {
-    return { ...channel.toFormattedJSON(), ownerAccountId: channel.accountId }
+    return {
+      ...channel.toFormattedJSON(),
+
+      ownerAccountId: channel.Account?.id ?? null,
+      ownerAccountName: channel.Account?.Actor.preferredUsername ?? null
+    }
   }
 }

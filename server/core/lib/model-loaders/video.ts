@@ -1,31 +1,32 @@
-import { CONFIG } from '@server/initializers/config.js'
 import { VideoModel } from '@server/models/video/video.js'
 import {
+  MVideoAP,
   MVideoAccountLightBlacklistAllFiles,
   MVideoFormattableDetails,
   MVideoFull,
   MVideoId,
   MVideoImmutable,
-  MVideoThumbnails,
+  MVideoThumbnailsBlacklist,
   MVideoWithBlacklist,
   MVideoWithRights
 } from '@server/types/models/index.js'
-import { getOrCreateAPVideo } from '../activitypub/videos/get.js'
 
 type VideoLoadType =
   | 'for-api'
+  | 'ap'
   | 'full'
   | 'with-blacklist'
-  | 'with-thumbnails'
+  | 'with-thumbnails-blacklist'
   | 'with-rights'
   | 'id'
   | 'none'
   | 'unsafe-immutable-only'
 
 function loadVideo (id: number | string, fetchType: 'for-api', userId?: number): Promise<MVideoFormattableDetails>
+function loadVideo (id: number | string, fetchType: 'ap'): Promise<MVideoAP>
 function loadVideo (id: number | string, fetchType: 'full', userId?: number): Promise<MVideoFull>
 function loadVideo (id: number | string, fetchType: 'with-blacklist', userId?: number): Promise<MVideoWithBlacklist>
-function loadVideo (id: number | string, fetchType: 'with-thumbnails', userId?: number): Promise<MVideoThumbnails>
+function loadVideo (id: number | string, fetchType: 'with-thumbnails-blacklist', userId?: number): Promise<MVideoThumbnailsBlacklist>
 function loadVideo (id: number | string, fetchType: 'id' | 'none', userId?: number): Promise<MVideoId>
 function loadVideo (id: number | string, fetchType: 'unsafe-immutable-only'): Promise<MVideoImmutable>
 function loadVideo (id: number | string, fetchType: 'with-rights'): Promise<MVideoWithRights>
@@ -33,21 +34,23 @@ function loadVideo (
   id: number | string,
   fetchType: VideoLoadType,
   userId?: number
-): Promise<MVideoFull | MVideoWithBlacklist | MVideoId | MVideoImmutable | MVideoThumbnails | MVideoWithRights>
+): Promise<MVideoAP | MVideoFull | MVideoWithBlacklist | MVideoId | MVideoImmutable | MVideoThumbnailsBlacklist | MVideoWithRights>
 function loadVideo (
   id: number | string,
   fetchType: VideoLoadType,
   userId?: number
-): Promise<MVideoFull | MVideoWithBlacklist | MVideoId | MVideoImmutable | MVideoThumbnails> {
+): Promise<MVideoAP | MVideoFull | MVideoWithBlacklist | MVideoId | MVideoImmutable | MVideoThumbnailsBlacklist> {
   if (fetchType === 'for-api') return VideoModel.loadForGetAPI({ id, userId })
 
-  if (fetchType === 'full') return VideoModel.loadFull(id, undefined, userId)
+  if (fetchType === 'ap') return VideoModel.loadAP(id)
+
+  if (fetchType === 'full') return VideoModel.loadFull(id)
 
   if (fetchType === 'unsafe-immutable-only') return VideoModel.loadImmutableAttributes(id)
 
   if (fetchType === 'with-blacklist') return VideoModel.loadWithBlacklist(id)
 
-  if (fetchType === 'with-thumbnails') return VideoModel.loadWithThumbnails(id)
+  if (fetchType === 'with-thumbnails-blacklist') return VideoModel.loadWithThumbnailsAndBlacklist(id)
 
   if (fetchType === 'with-rights') return VideoModel.loadWithRights(id)
 
@@ -74,26 +77,7 @@ function loadVideoByUrl (
   if (fetchType === 'with-blacklist') return VideoModel.loadByUrlWithBlacklist(url)
 }
 
-async function loadOrCreateVideoIfAllowedForUser (videoUrl: string) {
-  if (CONFIG.SEARCH.REMOTE_URI.USERS) {
-    try {
-      const res = await getOrCreateAPVideo({
-        videoObject: videoUrl,
-        fetchType: 'unsafe-immutable-only',
-        allowRefresh: false
-      })
-
-      return res?.video
-    } catch {
-      return undefined
-    }
-  }
-
-  return VideoModel.loadByUrlImmutableAttributes(videoUrl)
-}
-
 export {
-  loadOrCreateVideoIfAllowedForUser,
   loadVideo,
   loadVideoByUrl,
   type VideoLoadByUrlType,

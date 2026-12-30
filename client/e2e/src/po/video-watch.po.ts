@@ -1,7 +1,7 @@
-import { browserSleep, FIXTURE_URLS, go } from '../utils'
+import { browserSleep, FIXTURE_URLS, go, waitForDisplayedFresh } from '../utils'
 
 export class VideoWatchPage {
-  constructor (private isMobileDevice: boolean, private isSafari: boolean) {
+  constructor (private isSafari: boolean) {
   }
 
   waitWatchVideoName (videoName: string, maxTime?: number) {
@@ -176,7 +176,7 @@ export class VideoWatchPage {
     await displayName().waitForDisplayed()
     await displayName().setValue(name)
 
-    return $('.new-playlist-block input[type=submit]').click()
+    return $('my-playlist-create-block input[type=submit]').click()
   }
 
   async saveToPlaylist (name: string) {
@@ -221,8 +221,10 @@ export class VideoWatchPage {
     await replyButton.scrollIntoView({ block: 'center' })
     await confirmButton.click()
 
+    // The reply may be rendered again just after its creation
+    await waitForDisplayedFresh(() => $('.is-child .comment-html p'))
+
     const createdComment = $('.is-child .comment-html p')
-    await createdComment.waitForDisplayed()
 
     return expect(await createdComment.getText()).toBe(comment)
   }

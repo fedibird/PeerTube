@@ -1,15 +1,16 @@
-import { Component, ElementRef, OnInit, inject, viewChild } from '@angular/core'
+import { ChangeDetectionStrategy, Component, ElementRef, OnInit, inject, viewChild } from '@angular/core'
 import { ActivatedRoute, RouterOutlet } from '@angular/router'
 import { AboutHTML } from '@app/shared/shared-main/instance/instance.service'
-import { ServerConfig, ServerStats } from '@peertube/peertube-models'
+import { HorizontalMenuComponent, HorizontalMenuEntry } from '@app/shared/shared-main/menu/horizontal-menu.component'
+import { ServerConfig } from '@peertube/peertube-models'
 import { ResolverData } from './about-instance.resolver'
 import { InstanceStatRulesComponent } from './instance-stat-rules.component'
-import { HorizontalMenuComponent, HorizontalMenuEntry } from '@app/shared/shared-main/menu/horizontal-menu.component'
 
 @Component({
   selector: 'my-about-instance',
   templateUrl: './about-instance.component.html',
   styleUrls: [ './about-instance.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     InstanceStatRulesComponent,
     HorizontalMenuComponent,
@@ -22,18 +23,16 @@ export class AboutInstanceComponent implements OnInit {
   readonly descriptionWrapper = viewChild<ElementRef<HTMLInputElement>>('descriptionWrapper')
 
   aboutHTML: AboutHTML
-  serverStats: ServerStats
   serverConfig: ServerConfig
   menuEntries: HorizontalMenuEntry[] = []
 
   ngOnInit () {
     const {
+      about,
       aboutHTML,
-      serverStats,
       serverConfig
     }: ResolverData = this.route.snapshot.data.instanceData
 
-    this.serverStats = serverStats
     this.serverConfig = serverConfig
 
     this.aboutHTML = aboutHTML
@@ -52,7 +51,7 @@ export class AboutInstanceComponent implements OnInit {
       })
     }
 
-    if (aboutHTML.moderationInformation || aboutHTML.codeOfConduct) {
+    if (aboutHTML.moderationInformation || aboutHTML.codeOfConduct || serverConfig.blocklist.publicLog.enabled) {
       this.menuEntries.push({
         label: $localize`Moderation and code of conduct`,
         routerLink: '/about/instance/moderation'
@@ -64,5 +63,23 @@ export class AboutInstanceComponent implements OnInit {
       label: $localize`Technical information`,
       routerLink: '/about/instance/tech'
     })
+
+    if (about.instance.support.text) {
+      this.menuEntries.push({
+        label: $localize`Support`,
+        routerLink: '/about/instance/support',
+        // Only used to highlight the menu entry, not to display it
+        isDisplayed: () => false
+      })
+    }
+
+    if (serverConfig.email.enabled && serverConfig.contactForm.enabled) {
+      this.menuEntries.push({
+        label: $localize`Contact`,
+        routerLink: '/about/instance/contact',
+        // Only used to highlight the menu entry, not to display it
+        isDisplayed: () => false
+      })
+    }
   }
 }

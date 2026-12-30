@@ -1,9 +1,14 @@
+import { FileStorage, FileStorageType } from '@peertube/peertube-models'
 import { sha1 } from '@peertube/peertube-node-utils'
-import { WEBSERVER } from '@server/initializers/constants.js'
+import { isObjectNotFoundError } from '@server/lib/object-storage/object-storage-helpers.js'
+import { makeCommonFileAvailable, storeCommonFile } from '@server/lib/object-storage/common-files.js'
 import { generateTorrentFileName } from '@server/lib/paths.js'
+import { buildLocalAnnounceList } from '@server/lib/tracker-urls.js'
 import { VideoPathManager } from '@server/lib/video-path-manager.js'
 import { createTorrentFromWorker } from '@server/lib/worker/parent-process.js'
-import { MVideoFile } from '@server/types/models/video/video-file.js'
+import { VideoFileModel } from '@server/models/video/video-file.js'
+import { VideoInfohashModel } from '@server/models/video/video-infohash.js'
+import { MVideoFile, MVideoFileInfoHash } from '@server/types/models/video/video-file.js'
 import { MStreamingPlaylistVideo } from '@server/types/models/video/video-streaming-playlist.js'
 import { MVideo } from '@server/types/models/video/video.js'
 import bencode from 'bencode'
@@ -14,13 +19,22 @@ import { encode as magnetUriEncode } from 'magnet-uri'
 import parseTorrent from 'parse-torrent'
 import { dirname, join } from 'path'
 import { pipeline } from 'stream'
-import type { Instance, TorrentFile } from 'webtorrent'
-import { logger } from '../helpers/logger.js'
+import type WebTorrent from 'webtorrent'
+import type { TorrentFile } from 'webtorrent'
+import { createLogger } from '../helpers/logger.js'
 import { generateVideoImportTmpPath } from '../helpers/utils.js'
 import { extractVideo } from '../helpers/video.js'
 import { CONFIG } from '../initializers/config.js'
 
-export async function downloadWebTorrentVideo (target: { uri: string, torrentPath: string | null }, timeout: number) {
+const logger = createLogger()
+
+export async function downloadWebTorrentVideo (
+  target: { uri: string, torrentPath: string | null },
+  timeout: number,
+  limits: {
+    maxFileSize?: number // In bytes
+  } = {}
+) {
   const torrentId = target.uri || target.torrentPath
   let timer
 
@@ -38,7 +52,7 @@ export async function downloadWebTorrentVideo (target: { uri: string, torrentPat
     lsd: false,
     downloadLimit: 5_000_000,
     uploadLimit: 5_000_000
-  } as any)
+  })
 
   return new Promise<string>(async (res, rej) => {
     let file: TorrentFile
@@ -67,6 +81,18 @@ export async function downloadWebTorrentVideo (target: { uri: string, torrentPat
       logger.debug('Got torrent from webtorrent %s.', torrentId, { infoHash: torrent.infoHash })
 
       file = torrent.files[0]
+
+      if (Number.isFinite(limits.maxFileSize) && file.length > limits.maxFileSize) {
+        if (timer) clearTimeout(timer)
+
+        return safeWebtorrentDestroy({
+          webtorrent,
+          downloadedFile: { directoryPath, filepath: file.path },
+          torrentPath: target.torrentPath
+        }).then(() =>
+          rej(new Error(`The user video quota is exceeded: the torrent file is larger than the ${limits.maxFileSize} remaining bytes`))
+        )
+      }
 
       // FIXME: avoid creating another stream when https://github.com/webtorrent/webtorrent/issues/1517 is fixed
       const writeStream = createWriteStream(path)
@@ -111,13 +137,13 @@ export async function downloadWebTorrentVideo (target: { uri: string, torrentPat
   })
 }
 
-export function createTorrentAndSetInfoHash (videoOrPlaylist: MVideo | MStreamingPlaylistVideo, videoFile: MVideoFile) {
+export function createTorrentForFile (videoOrPlaylist: MVideo | MStreamingPlaylistVideo, videoFile: MVideoFile) {
   return VideoPathManager.Instance.makeAvailableVideoFile(videoFile.withVideoOrPlaylist(videoOrPlaylist), videoPath => {
-    return createTorrentAndSetInfoHashFromPath(videoOrPlaylist, videoFile, videoPath)
+    return createTorrentForFileFromPath(videoOrPlaylist, videoFile, videoPath)
   })
 }
 
-export async function createTorrentAndSetInfoHashFromPath (
+export async function createTorrentForFileFromPath (
   videoOrPlaylist: MVideo | MStreamingPlaylistVideo,
   videoFile: MVideoFile,
   filePath: string
@@ -130,28 +156,41 @@ export async function createTorrentAndSetInfoHashFromPath (
     // Keep the extname, it's used by the client to stream the file inside a web browser
     name: buildInfoName(video, videoFile),
     createdBy: 'PeerTube',
-    announceList: buildAnnounceList(),
+    announceList: buildLocalAnnounceList(),
     urlList: buildUrlList(video, videoFile)
   })
 
+  const onObjectStorage = CONFIG.OBJECT_STORAGE.ENABLED
+
   const torrentFilename = generateTorrentFileName(videoOrPlaylist, videoFile.resolution)
-  const torrentPath = join(CONFIG.STORAGE.TORRENTS_DIR, torrentFilename)
+  // Write in tmp when the final destination is object storage
+  const torrentPath = join(onObjectStorage ? CONFIG.STORAGE.TMP_DIR : CONFIG.STORAGE.TORRENTS_DIR, torrentFilename)
   logger.info('Creating torrent %s.', torrentPath)
 
   await writeFile(torrentPath, torrentContent)
 
-  // Remove old torrent file if it existed
-  if (videoFile.hasTorrent()) {
-    await remove(join(CONFIG.STORAGE.TORRENTS_DIR, videoFile.torrentFilename))
+  if (onObjectStorage) {
+    await storeCommonFile('torrents', torrentPath, torrentFilename)
+    await remove(torrentPath)
   }
 
-  // FIXME: typings: parseTorrent now returns an async result
-  const parsedTorrent = await (parseTorrent(torrentContent) as unknown as Promise<parseTorrent.Instance>)
-  videoFile.infoHash = parsedTorrent.infoHash
-  videoFile.torrentFilename = torrentFilename
+  // Remove old torrent file if it existed
+  if (videoFile.hasTorrent()) {
+    await videoFile.removeTorrent()
+  }
+
+  const parsedTorrent = await parseTorrent(torrentContent)
+
+  return {
+    infoHash: parsedTorrent.infoHash,
+    torrentFilename,
+    torrentStorage: onObjectStorage
+      ? FileStorage.OBJECT_STORAGE
+      : FileStorage.FILE_SYSTEM
+  }
 }
 
-export async function updateTorrentMetadata (videoOrPlaylist: MVideo | MStreamingPlaylistVideo, videoFile: MVideoFile) {
+export async function updateTorrentForFileAndSave (videoOrPlaylist: MVideo | MStreamingPlaylistVideo, videoFile: MVideoFile) {
   const video = extractVideo(videoOrPlaylist)
 
   if (!videoFile.torrentFilename) {
@@ -159,17 +198,73 @@ export async function updateTorrentMetadata (videoOrPlaylist: MVideo | MStreamin
     return
   }
 
-  const oldTorrentPath = join(CONFIG.STORAGE.TORRENTS_DIR, videoFile.torrentFilename)
+  const oldTorrentFilename = videoFile.torrentFilename
+  const storage = videoFile.torrentStorage
 
-  if (!await pathExists(oldTorrentPath)) {
-    logger.info('Do not update torrent metadata %s of video %s because the file does not exist anymore.', video.uuid, oldTorrentPath)
+  const torrentContent = await readTorrentContent(videoFile)
+  if (!torrentContent) {
+    logger.info('Do not update torrent metadata of video %s because the torrent does not exist anymore.', video.uuid)
     return
   }
 
-  const torrentContent = await readFile(oldTorrentPath)
+  const { infoHash, torrentFilename: newTorrentFilename } = await rewriteTorrent({ videoOrPlaylist, videoFile, torrentContent, storage })
+
+  logger.info('Updated torrent metadata %s -> %s.', oldTorrentFilename, newTorrentFilename)
+
+  // The video file may have been deleted in the meantime, so don't leave the new torrent behind
+  if (!await VideoFileModel.load(videoFile.id)) {
+    logger.info('Do not save torrent metadata update %s because the video file does not exist anymore.', newTorrentFilename)
+
+    await VideoFileModel.removeTorrentFile(newTorrentFilename, storage)
+    return
+  }
+
+  videoFile.torrentFilename = newTorrentFilename
+  videoFile.torrentStorage = storage
+
+  await VideoInfohashModel.replaceFileInfohash(videoFile.id, infoHash)
+
+  await videoFile.save()
+
+  await VideoFileModel.removeTorrentFile(oldTorrentFilename, storage)
+}
+
+export async function createTorrentFromTorrentOf (options: {
+  videoOrPlaylist: MVideo | MStreamingPlaylistVideo
+  videoFile: MVideoFile
+  sourceFile: MVideoFile
+}) {
+  const { videoOrPlaylist, videoFile, sourceFile } = options
+
+  const torrentContent = sourceFile.torrentFilename
+    ? await readTorrentContent(sourceFile)
+    : undefined
+
+  if (!torrentContent) return createTorrentForFile(videoOrPlaylist, videoFile)
+
+  return rewriteTorrent({
+    videoOrPlaylist,
+    videoFile,
+    torrentContent,
+    storage: CONFIG.OBJECT_STORAGE.ENABLED
+      ? FileStorage.OBJECT_STORAGE
+      : FileStorage.FILE_SYSTEM
+  })
+}
+
+// Write a new torrent for this video file with the pieces of an existing torrent
+async function rewriteTorrent (options: {
+  videoOrPlaylist: MVideo | MStreamingPlaylistVideo
+  videoFile: MVideoFile
+  torrentContent: Buffer
+  storage: FileStorageType
+}) {
+  const { videoOrPlaylist, videoFile, torrentContent, storage } = options
+  const video = extractVideo(videoOrPlaylist)
+
   const decoded = bencode.decode(torrentContent)
 
-  decoded['announce-list'] = buildAnnounceList()
+  decoded['announce-list'] = buildLocalAnnounceList()
   decoded.announce = decoded['announce-list'][0][0]
 
   decoded['url-list'] = buildUrlList(video, videoFile)
@@ -177,21 +272,46 @@ export async function updateTorrentMetadata (videoOrPlaylist: MVideo | MStreamin
   decoded.info.name = buildInfoName(video, videoFile)
   decoded['creation date'] = Math.ceil(Date.now() / 1000)
 
-  const newTorrentFilename = generateTorrentFileName(videoOrPlaylist, videoFile.resolution)
-  const newTorrentPath = join(CONFIG.STORAGE.TORRENTS_DIR, newTorrentFilename)
+  const torrentFilename = generateTorrentFileName(videoOrPlaylist, videoFile.resolution)
+  const onObjectStorage = storage === FileStorage.OBJECT_STORAGE
 
-  logger.info('Updating torrent metadata %s -> %s.', oldTorrentPath, newTorrentPath)
+  const torrentPath = join(onObjectStorage ? CONFIG.STORAGE.TMP_DIR : CONFIG.STORAGE.TORRENTS_DIR, torrentFilename)
+  await writeFile(torrentPath, bencode.encode(decoded))
 
-  await writeFile(newTorrentPath, bencode.encode(decoded))
-  await remove(oldTorrentPath)
+  if (onObjectStorage) {
+    await storeCommonFile('torrents', torrentPath, torrentFilename)
+    await remove(torrentPath)
+  }
 
-  videoFile.torrentFilename = newTorrentFilename
-  videoFile.infoHash = sha1(bencode.encode(decoded.info))
+  return {
+    infoHash: sha1(bencode.encode(decoded.info)),
+    torrentFilename,
+    torrentStorage: storage
+  }
+}
+
+async function readTorrentContent (videoFile: MVideoFile) {
+  if (videoFile.torrentStorage === FileStorage.OBJECT_STORAGE) {
+    try {
+      return await makeCommonFileAvailable('torrents', videoFile.torrentFilename, path => readFile(path))
+    } catch (err) {
+      // Other errors may be temporary: throw them so the caller can retry instead of keeping an outdated torrent
+      if (!isObjectNotFoundError(err)) throw err
+
+      logger.info('Cannot find torrent %s in object storage.', videoFile.torrentFilename, { err })
+      return undefined
+    }
+  }
+
+  const oldTorrentPath = join(CONFIG.STORAGE.TORRENTS_DIR, videoFile.torrentFilename)
+  if (!await pathExists(oldTorrentPath)) return undefined
+
+  return readFile(oldTorrentPath)
 }
 
 export function generateMagnetUri (
   video: MVideo,
-  videoFile: MVideoFile,
+  videoFile: MVideoFileInfoHash,
   trackerUrls: string[]
 ) {
   const xs = videoFile.getTorrentUrl()
@@ -205,7 +325,7 @@ export function generateMagnetUri (
     xs,
     announce,
     urlList,
-    infoHash: videoFile.infoHash,
+    infoHash: videoFile.InfoHash.toHexInfohash(),
     name: video.name
   }
 
@@ -217,7 +337,7 @@ export function generateMagnetUri (
 // ---------------------------------------------------------------------------
 
 function safeWebtorrentDestroy (options: {
-  webtorrent: Instance
+  webtorrent: WebTorrent
   downloadedFile: { directoryPath: string, filepath: string } | null
   torrentPath: string | null
 }) {
@@ -253,13 +373,6 @@ function deleteDownloadedFile (downloadedFile: { directoryPath: string, filepath
   logger.debug('Removing %s after webtorrent download.', toRemovePath)
   remove(toRemovePath)
     .catch(err => logger.error('Cannot remove torrent file %s in webtorrent download.', toRemovePath, { err }))
-}
-
-function buildAnnounceList () {
-  return [
-    [ WEBSERVER.WS + '://' + WEBSERVER.HOSTNAME + ':' + WEBSERVER.PORT + '/tracker/socket' ],
-    [ WEBSERVER.URL + '/tracker/announce' ]
-  ]
 }
 
 function buildUrlList (video: MVideo, videoFile: MVideoFile) {

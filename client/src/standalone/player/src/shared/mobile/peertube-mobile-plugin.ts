@@ -67,10 +67,30 @@ class PeerTubeMobilePlugin extends Plugin {
   dispose () {
     if (this.onPlayHandler) this.player.off('play', this.onPlayHandler)
     if (this.onFullScreenChangeHandler) this.player.off('fullscreenchange', this.onFullScreenChangeHandler)
-    if (this.onTouchStartHandler) this.player.off('touchstart', this.onFullScreenChangeHandler)
-    if (this.onMobileButtonTouchStartHandler) {
-      this.peerTubeMobileButtons?.el().removeEventListener('touchstart', this.onMobileButtonTouchStartHandler)
+    if (this.onTouchStartHandler) this.player.off('touchstart', this.onTouchStartHandler)
+
+    if (this.seekBar) {
+      this.seekBar.off('slideractive', this.sliderActiveHandler)
+      this.seekBar.off('sliderinactive', this.sliderInactiveHandler)
     }
+
+    if (this.tapTimeout) clearTimeout(this.tapTimeout)
+    if (this.setCurrentTimeTimeout) clearTimeout(this.setCurrentTimeTimeout)
+
+    if (this.peerTubeMobileButtons) {
+      if (this.onMobileButtonTouchStartHandler) {
+        const el = this.peerTubeMobileButtons.el() as HTMLElement
+
+        el?.removeEventListener('touchstart', this.onMobileButtonTouchStartHandler)
+      }
+
+      this.player.removeChild(this.peerTubeMobileButtons)
+      this.peerTubeMobileButtons.dispose()
+    }
+
+    this.player.removeClass('vjs-mobile-sliding')
+    this.player.removeClass('vjs-fast-seeking')
+    this.player.removeClass('vjs-force-inactive')
 
     super.dispose()
   }
@@ -145,7 +165,8 @@ class PeerTubeMobilePlugin extends Plugin {
       handleTouchStart(event)
     }
 
-    this.peerTubeMobileButtons.el().addEventListener('touchstart', this.onMobileButtonTouchStartHandler, { passive: false })
+    const el = this.peerTubeMobileButtons.el() as HTMLElement
+    el.addEventListener('touchstart', this.onMobileButtonTouchStartHandler, { passive: false })
   }
 
   private onDoubleTap (event: TouchEvent) {

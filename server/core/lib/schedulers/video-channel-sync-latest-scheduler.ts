@@ -1,4 +1,4 @@
-import { logger, loggerTagsFactory } from '@server/helpers/logger.js'
+import { createLogger } from '@server/helpers/logger.js'
 import { CONFIG } from '@server/initializers/config.js'
 import { VideoChannelSyncModel } from '@server/models/video/video-channel-sync.js'
 import { VideoChannelModel } from '@server/models/video/video-channel.js'
@@ -7,7 +7,7 @@ import { SCHEDULER_INTERVALS_MS } from '../../initializers/constants.js'
 import { synchronizeChannel } from '../sync-channel.js'
 import { AbstractScheduler } from './abstract-scheduler.js'
 
-const lTags = loggerTagsFactory('schedulers', 'channel-synchronization')
+const logger = createLogger('schedulers', 'channel-synchronization')
 
 export class VideoChannelSyncLatestScheduler extends AbstractScheduler {
   private static instance: AbstractScheduler
@@ -19,37 +19,56 @@ export class VideoChannelSyncLatestScheduler extends AbstractScheduler {
 
   protected async internalExecute () {
     if (!CONFIG.IMPORT.VIDEO_CHANNEL_SYNCHRONIZATION.ENABLED) {
-      logger.debug('Discard channels synchronization as the feature is disabled', lTags())
+      logger.debug('Discard channels synchronization as the feature is disabled')
       return
     }
 
-    logger.info('Checking channels to synchronize', lTags())
+    logger.info('Checking channels to synchronize')
 
     const channelSyncs = await VideoChannelSyncModel.listSyncs()
 
     for (const sync of channelSyncs) {
       const channel = await VideoChannelModel.loadAndPopulateAccount(sync.videoChannelId)
 
-      // We can't rely on publication date for playlist elements
-      // For example, an old video may have been added to a playlist since the last sync
-      let skipPublishedBeforeOrEq: Date
+      await logger.withContext([ sync.externalChannelUrl ], async () => {
+        // A previous full run got interrupted: retry where we stopped to not miss videos
+        if (sync.fullSyncCutoffAt) {
+          logger.info(
+            `Channel sync ${sync.id} has an unfinished full sync (cutoff ${sync.fullSyncCutoffAt.toISOString()}), continuing it`
+          )
 
-      if (!this.isPlaylistUrl(sync.externalChannelUrl)) {
-        const lastImport = await VideoImportModel.loadLastImportBySyncId({ channelSyncId: sync.id })
+          await synchronizeChannel({
+            channel,
+            externalChannelUrl: sync.externalChannelUrl,
+            videosCountLimit: CONFIG.IMPORT.VIDEO_CHANNEL_SYNCHRONIZATION.FULL_SYNC_VIDEOS_LIMIT,
+            channelSync: sync,
+            skipPublishedBeforeOrEq: sync.fullSyncCutoffAt
+          })
 
-        if (lastImport && lastImport.Video?.originallyPublishedAt) {
-          skipPublishedBeforeOrEq = lastImport.Video.originallyPublishedAt
-        } else {
-          skipPublishedBeforeOrEq = sync.lastSyncAt || sync.createdAt
+          return
         }
-      }
 
-      await synchronizeChannel({
-        channel,
-        externalChannelUrl: sync.externalChannelUrl,
-        videosCountLimit: CONFIG.IMPORT.VIDEO_CHANNEL_SYNCHRONIZATION.VIDEOS_LIMIT_PER_SYNCHRONIZATION,
-        channelSync: sync,
-        skipPublishedBeforeOrEq
+        // We can't rely on publication date for playlist elements
+        // For example, an old video may have been added to a playlist since the last sync
+        let skipPublishedBeforeOrEq: Date
+
+        if (!this.isPlaylistUrl(sync.externalChannelUrl)) {
+          const lastImport = await VideoImportModel.loadLastImportBySyncId({ channelSyncId: sync.id })
+
+          if (lastImport && lastImport.Video?.originallyPublishedAt) {
+            skipPublishedBeforeOrEq = lastImport.Video.originallyPublishedAt
+          } else {
+            skipPublishedBeforeOrEq = sync.lastSyncAt || sync.createdAt
+          }
+        }
+
+        await synchronizeChannel({
+          channel,
+          externalChannelUrl: sync.externalChannelUrl,
+          videosCountLimit: CONFIG.IMPORT.VIDEO_CHANNEL_SYNCHRONIZATION.VIDEOS_LIMIT_PER_SYNCHRONIZATION,
+          channelSync: sync,
+          skipPublishedBeforeOrEq
+        })
       })
     }
   }

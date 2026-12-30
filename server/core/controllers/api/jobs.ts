@@ -1,4 +1,5 @@
 import { HttpStatusCode, Job, JobState, JobType, ResultList, UserRight } from '@peertube/peertube-models'
+import { auditLog, buildJobAuditEntity, buildJobQueueAuditEntity, getAuditActorFromRes } from '@server/lib/audit-log/index.js'
 import { Job as BullJob } from 'bullmq'
 import express from 'express'
 import { isArray } from '../../helpers/custom-validators/misc.js'
@@ -7,6 +8,7 @@ import {
   apiRateLimiter,
   asyncMiddleware,
   authenticate,
+  cancelJobValidator,
   ensureUserHasRight,
   jobsSortValidator,
   openapiOperationDoc,
@@ -14,25 +16,31 @@ import {
   setDefaultPagination,
   setDefaultSort
 } from '../../middlewares/index.js'
-import { listJobsValidator } from '../../middlewares/validators/jobs.js'
+import { jobQueueStateValidator, listJobsValidator } from '../../middlewares/validators/jobs.js'
 
 const jobsRouter = express.Router()
 
 jobsRouter.use(apiRateLimiter)
 
-jobsRouter.post('/pause',
+// Pause/resume/cancel requests are broadcasted to every process of the platform
+jobsRouter.post(
+  '/pause',
   authenticate,
   ensureUserHasRight(UserRight.MANAGE_JOBS),
+  jobQueueStateValidator,
   asyncMiddleware(pauseJobQueue)
 )
 
-jobsRouter.post('/resume',
+jobsRouter.post(
+  '/resume',
   authenticate,
   ensureUserHasRight(UserRight.MANAGE_JOBS),
-  resumeJobQueue
+  jobQueueStateValidator,
+  asyncMiddleware(resumeJobQueue)
 )
 
-jobsRouter.get('/:state?',
+jobsRouter.get(
+  '/:state?',
   openapiOperationDoc({ operationId: 'getJobs' }),
   authenticate,
   ensureUserHasRight(UserRight.MANAGE_JOBS),
@@ -44,6 +52,15 @@ jobsRouter.get('/:state?',
   asyncMiddleware(listJobs)
 )
 
+jobsRouter.post(
+  '/:jobType/:jobId/cancel',
+  openapiOperationDoc({ operationId: 'cancelJob' }),
+  authenticate,
+  ensureUserHasRight(UserRight.MANAGE_JOBS),
+  cancelJobValidator,
+  asyncMiddleware(cancelJob)
+)
+
 // ---------------------------------------------------------------------------
 
 export {
@@ -53,13 +70,35 @@ export {
 // ---------------------------------------------------------------------------
 
 async function pauseJobQueue (req: express.Request, res: express.Response) {
-  await JobQueue.Instance.pause()
+  await JobQueue.Instance.pause({ processRoles: req.body.processRoles })
+
+  auditLog.update(
+    getAuditActorFromRes(res),
+    () => buildJobQueueAuditEntity({ paused: true, processRoles: req.body.processRoles }),
+    auditLog.snapshot(() => buildJobQueueAuditEntity({ paused: false, processRoles: req.body.processRoles }))
+  )
 
   return res.sendStatus(HttpStatusCode.NO_CONTENT_204)
 }
 
-function resumeJobQueue (req: express.Request, res: express.Response) {
-  JobQueue.Instance.resume()
+async function resumeJobQueue (req: express.Request, res: express.Response) {
+  await JobQueue.Instance.resume({ processRoles: req.body.processRoles })
+
+  auditLog.update(
+    getAuditActorFromRes(res),
+    () => buildJobQueueAuditEntity({ paused: false, processRoles: req.body.processRoles }),
+    auditLog.snapshot(() => buildJobQueueAuditEntity({ paused: true, processRoles: req.body.processRoles }))
+  )
+
+  return res.sendStatus(HttpStatusCode.NO_CONTENT_204)
+}
+
+async function cancelJob (req: express.Request, res: express.Response) {
+  const job = res.locals.job
+
+  await JobQueue.Instance.cancelJob(job.queueName as JobType, job)
+
+  auditLog.delete(getAuditActorFromRes(res), () => buildJobAuditEntity({ id: job.id, type: job.queueName }))
 
   return res.sendStatus(HttpStatusCode.NO_CONTENT_204)
 }
@@ -100,7 +139,8 @@ async function formatJob (job: BullJob, state?: JobState): Promise<Job> {
     error: getJobError(job),
     createdAt: new Date(job.timestamp),
     finishedOn: new Date(job.finishedOn),
-    processedOn: new Date(job.processedOn)
+    processedOn: new Date(job.processedOn),
+    canCancel: await JobQueue.Instance.canCancelJob(job.queueName as JobType, job)
   }
 }
 

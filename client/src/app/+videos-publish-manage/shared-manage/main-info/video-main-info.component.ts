@@ -1,8 +1,8 @@
 import { CommonModule } from '@angular/common'
-import { ChangeDetectorRef, Component, inject, NgZone, OnDestroy, OnInit, viewChild } from '@angular/core'
+import { ChangeDetectionStrategy, ChangeDetectorRef, Component, inject, NgZone, OnDestroy, OnInit, viewChild } from '@angular/core'
 import { AbstractControl, FormArray, FormControl, FormGroup, FormsModule, ReactiveFormsModule, Validators } from '@angular/forms'
 import { Router, RouterLink } from '@angular/router'
-import { AuthService, ConfirmService, HooksService, Notifier, PluginService, ServerService } from '@app/core'
+import { ConfirmService, HooksService, Notifier, PluginService, ServerService } from '@app/core'
 import { BuildFormArgument, BuildFormValidator } from '@app/shared/form-validators/form-validator.model'
 import {
   VIDEO_CATEGORY_VALIDATOR,
@@ -25,8 +25,9 @@ import { FormValidatorService } from '@app/shared/shared-forms/form-validator.se
 import { InputTextComponent } from '@app/shared/shared-forms/input-text.component'
 import { MarkdownTextareaComponent } from '@app/shared/shared-forms/markdown-textarea.component'
 import { PeertubeCheckboxComponent } from '@app/shared/shared-forms/peertube-checkbox.component'
-import { SelectChannelComponent } from '@app/shared/shared-forms/select/select-channel.component'
+import { SelectChannelAutoComponent } from '@app/shared/shared-forms/select/channel/select-channel-auto.component'
 import { SelectOptionsComponent } from '@app/shared/shared-forms/select/select-options.component'
+import { SelectRadioComponent } from '@app/shared/shared-forms/select/select-radio.component'
 import { SelectTagsComponent } from '@app/shared/shared-forms/select/select-tags.component'
 import { ButtonComponent } from '@app/shared/shared-main/buttons/button.component'
 import { AlertComponent } from '@app/shared/shared-main/common/alert.component'
@@ -40,11 +41,12 @@ import {
   HTMLServerConfig,
   RegisterClientFormFieldOptions,
   RegisterClientVideoFieldOptions,
+  VideoAIUsageType,
+  VideoCommercialContentType,
   VideoPrivacy,
   VideoPrivacyType
 } from '@peertube/peertube-models'
-import { SelectChannelItem } from '@pt-types'
-import { logger } from '@root-helpers/logger'
+import { SelectChannelItem, SelectRadioItem } from '@pt-types'
 import { PluginInfo } from '@root-helpers/plugins-manager'
 import debug from 'debug'
 import { DatePickerModule } from 'primeng/datepicker'
@@ -75,6 +77,8 @@ type Form = {
   category: FormControl<number>
   licence: FormControl<number>
   language: FormControl<string>
+  aiUsage: FormControl<VideoAIUsageType>
+  commercialContent: FormControl<VideoCommercialContentType>
   description: FormControl<string>
   tags: FormArray<FormControl<string>>
   thumbnailfile: FormControl<Blob>
@@ -89,6 +93,7 @@ type Form = {
     '../common/video-manage-page-common.scss'
   ],
   templateUrl: './video-main-info.component.html',
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     CommonModule,
     FormsModule,
@@ -97,8 +102,8 @@ type Form = {
     PeerTubeTemplateDirective,
     SelectTagsComponent,
     MarkdownTextareaComponent,
-    SelectChannelComponent,
     SelectOptionsComponent,
+    SelectRadioComponent,
     InputTextComponent,
     DatePickerModule,
     PeertubeCheckboxComponent,
@@ -108,12 +113,12 @@ type Form = {
     RouterLink,
     AlertComponent,
     ButtonComponent,
-    SendChangeOwnershipComponent
+    SendChangeOwnershipComponent,
+    SelectChannelAutoComponent
   ]
 })
 export class VideoMainInfoComponent implements OnInit, OnDestroy {
   private formValidatorService = inject(FormValidatorService)
-  private authService = inject(AuthService)
   private formReactiveService = inject(FormReactiveService)
   private videoService = inject(VideoService)
   private serverService = inject(ServerService)
@@ -142,6 +147,8 @@ export class VideoMainInfoComponent implements OnInit, OnDestroy {
   videoCategories: ConstantLabel<number>[] = []
   videoLicences: ConstantLabel<number>[] = []
   videoLanguages: ConstantLabel<string>[] = []
+  aiUsages: SelectRadioItem[] = []
+  commercialContents: SelectRadioItem[] = []
 
   pluginDataFormGroup: FormGroup
 
@@ -168,6 +175,11 @@ export class VideoMainInfoComponent implements OnInit, OnDestroy {
 
   pendingOwnershipRequest: ChangeOwnership
 
+  initialOwner: {
+    channelId: number
+    accountName: string
+  }
+
   private schedulerInterval: any
   private updatedSub: Subscription
 
@@ -188,6 +200,11 @@ export class VideoMainInfoComponent implements OnInit, OnDestroy {
     this.hideWaitTranscoding = hideWaitTranscoding
     this.forbidScheduledPublication = forbidScheduledPublication
 
+    this.initialOwner = {
+      channelId: this.videoEdit.getInitialAttributes().channelId,
+      accountName: this.videoEdit.getInitialAttributes().accountName
+    }
+
     this.buildForm()
 
     this.pluginService.ensurePluginsAreLoaded('video-edit')
@@ -198,6 +215,12 @@ export class VideoMainInfoComponent implements OnInit, OnDestroy {
 
     this.serverService.getVideoLicences()
       .subscribe(res => this.videoLicences = this.videoService.explainedLicenceLabels(res))
+
+    this.serverService.getVideoAIUsages()
+      .subscribe(res => this.aiUsages = res)
+
+    this.serverService.getVideoCommercialContents()
+      .subscribe(res => this.commercialContents = res)
 
     this.buildLanguages()
     this.buildPrivacies()
@@ -290,6 +313,8 @@ export class VideoMainInfoComponent implements OnInit, OnDestroy {
       category: VIDEO_CATEGORY_VALIDATOR,
       licence: VIDEO_LICENCE_VALIDATOR,
       language: VIDEO_LANGUAGE_VALIDATOR,
+      aiUsage: null,
+      commercialContent: null,
       description: VIDEO_DESCRIPTION_VALIDATOR,
       tags: VIDEO_TAGS_ARRAY_VALIDATOR,
       thumbnailfile: null,
@@ -377,7 +402,8 @@ export class VideoMainInfoComponent implements OnInit, OnDestroy {
         MESSAGES: {}
       }
 
-      pluginDefaults[name] = pluginData?.[name] ?? setting.commonOptions.default
+      // FormValidatorService falls back to '' when building the control, so mirror that here
+      pluginDefaults[name] = pluginData?.[name] ?? setting.commonOptions.default ?? ''
     }
 
     this.pluginDataFormGroup = new FormGroup<any>({})
@@ -461,8 +487,10 @@ export class VideoMainInfoComponent implements OnInit, OnDestroy {
 
     const oldChannelId = this.form.value.channelId
     const oldChannel = this.userChannels.find(c => c.id === oldChannelId)
+
+    // Can happen if we change the channel to a new owner
     if (!newChannel || !oldChannel) {
-      logger.error('Cannot find new or old channel.')
+      debugLogger('Channel change: new or old channel not found', { newChannel, oldChannel })
       return
     }
 
@@ -482,6 +510,10 @@ export class VideoMainInfoComponent implements OnInit, OnDestroy {
   }
 
   // ---------------------------------------------------------------------------
+
+  onChannelChanged (item: SelectChannelItem) {
+    this.videoEdit.loadChannelChange({ displayName: item.displayName, name: item.name, ownerAccountName: item.ownerAccountName })
+  }
 
   canBeDeletedOrTransferred () {
     return !!this.videoEdit.getVideoAttributes().id
@@ -543,11 +575,5 @@ export class VideoMainInfoComponent implements OnInit, OnDestroy {
 
         this.pendingOwnershipRequest = data[0]
       })
-  }
-
-  // ---------------------------------------------------------------------------
-
-  isVideoOwner () {
-    return this.videoEdit.getVideoAttributes().ownerAccountId === this.authService.getUser().account.id
   }
 }

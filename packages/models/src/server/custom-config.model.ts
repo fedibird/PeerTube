@@ -1,7 +1,8 @@
 import { PlayerTheme } from '../player/player-theme.type.js'
-import { VideoCommentPolicyType, VideoPrivacyType } from '../videos/index.js'
+import { VideoCommentPolicyType, VideoPrivacyType, VideoRecommendationScopeType } from '../videos/index.js'
 import { NSFWPolicyType } from '../videos/nsfw-policy.type.js'
 import { BroadcastMessageLevel } from './broadcast-message-level.type.js'
+import { InstanceTranslation } from './instance-translation.model.js'
 
 export type ConfigResolutions = {
   '0p': boolean
@@ -29,6 +30,8 @@ export interface CustomConfig {
     maintenanceLifetime: string
     businessModel: string
     hardwareInformation: string
+
+    translations: InstanceTranslation[]
 
     defaultLanguage: string
 
@@ -97,6 +100,7 @@ export interface CustomConfig {
     browseVideos: {
       defaultSort: string
       defaultScope: string
+      includeScheduledLive: boolean
     }
 
     menu: {
@@ -289,6 +293,12 @@ export interface CustomConfig {
     }
   }
 
+  blocklist: {
+    publicLog: {
+      enabled: boolean
+    }
+  }
+
   followers: {
     instance: {
       enabled: boolean
@@ -345,6 +355,7 @@ export interface CustomConfig {
     publish: {
       downloadEnabled: boolean
       commentsPolicy: VideoCommentPolicyType
+      recommendationScope: VideoRecommendationScopeType
       privacy: VideoPrivacyType
       licence: number
     }

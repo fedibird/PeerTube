@@ -1,5 +1,5 @@
 import { DecimalPipe } from '@angular/common'
-import { Component, OnInit, inject } from '@angular/core'
+import { Component, OnInit, inject, ChangeDetectionStrategy } from '@angular/core'
 import { RouterLink } from '@angular/router'
 import { ComponentPagination, hasMoreItems, Notifier, RestService, ServerService } from '@app/core'
 import { ActorAvatarComponent } from '@app/shared/shared-actor-image/actor-avatar.component'
@@ -8,6 +8,7 @@ import { InstanceFollowService } from '@app/shared/shared-instance/instance-foll
 import { ButtonComponent } from '@app/shared/shared-main/buttons/button.component'
 import { PluginSelectorDirective } from '@app/shared/shared-main/plugins/plugin-selector.directive'
 import { Actor, ServerStats } from '@peertube/peertube-models'
+import { logger } from '@root-helpers/logger'
 import { SortMeta } from 'primeng/api'
 import { FollowerImageComponent } from './follower-image.component'
 import { SubscriptionImageComponent } from './subscription-image.component'
@@ -16,6 +17,7 @@ import { SubscriptionImageComponent } from './subscription-image.component'
   selector: 'my-about-follows',
   templateUrl: './about-follows.component.html',
   styleUrls: [ './about-follows.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     ActorAvatarComponent,
     ButtonComponent,
@@ -51,6 +53,7 @@ export class AboutFollowsComponent implements OnInit {
   }
 
   serverStats: ServerStats
+  serverStatsError = false
 
   private loadingFollowers = false
   private loadingSubscriptions = false
@@ -66,7 +69,16 @@ export class AboutFollowsComponent implements OnInit {
 
     this.instanceName = this.server.getHTMLConfig().instance.name
 
-    this.server.getServerStats().subscribe(stats => this.serverStats = stats)
+    this.server.getServerStats()
+      .subscribe({
+        next: stats => this.serverStats = stats,
+
+        error: err => {
+          logger.error('Cannot load server stats', err)
+
+          this.serverStatsError = true
+        }
+      })
   }
 
   buildLink (host: string) {

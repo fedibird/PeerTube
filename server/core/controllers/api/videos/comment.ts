@@ -1,28 +1,32 @@
 import { pick } from '@peertube/peertube-core-utils'
-import {
-  HttpStatusCode,
-  ResultList,
-  ThreadsResultList,
-  UserRight,
-  VideoCommentCreate,
-  VideoCommentPolicy,
-  VideoCommentThreads
-} from '@peertube/peertube-models'
+import { HttpStatusCode, ResultList, ThreadsResultList, UserRight, VideoCommentCreate, VideoCommentPolicy } from '@peertube/peertube-models'
+import { getAuthUser } from '@server/helpers/express-utils.js'
+import { allowReplicaReadsToController } from '@server/middlewares/replica-reads.js'
 import { getServerActor } from '@server/models/application/application.js'
 import { MCommentFormattable } from '@server/types/models/index.js'
 import express from 'express'
-import { CommentAuditView, auditLoggerFactory, getAuditIdFromRes } from '../../../helpers/audit-logger.js'
+import { auditLog, buildCommentAuditEntity, getAuditActorFromRes } from '../../../lib/audit-log/index.js'
 import { getFormattedObjects } from '../../../helpers/utils.js'
+import { CONFIG } from '../../../initializers/config.js'
+import { VIDEO_COMMENTS_TREE } from '../../../initializers/constants.js'
 import { Notifier } from '../../../lib/notifier/index.js'
 import { Hooks } from '../../../lib/plugins/hooks.js'
-import { approveComment, buildFormattedCommentTree, createLocalVideoComment, removeComment } from '../../../lib/video-comment.js'
+import {
+  approveComment,
+  buildFormattedCommentTree,
+  buildFormattedCommentTrees,
+  createLocalVideoComment,
+  removeComment
+} from '../../../lib/video-comment.js'
 import {
   asyncMiddleware,
   asyncRetryTransactionMiddleware,
   authenticate,
+  buildRateLimiter,
   ensureUserHasRight,
   optionalAuthenticate,
   paginationValidator,
+  setDefaultCommentRepliesSort,
   setDefaultPagination,
   setDefaultSort
 } from '../../../middlewares/index.js'
@@ -31,6 +35,7 @@ import {
   addVideoCommentThreadValidator,
   approveVideoCommentValidator,
   listAllVideoCommentsForAdminValidator,
+  listVideoCommentRepliesValidator,
   listVideoCommentThreadsValidator,
   listVideoThreadCommentsValidator,
   removeVideoCommentValidator,
@@ -39,8 +44,17 @@ import {
 } from '../../../middlewares/validators/index.js'
 import { VideoCommentModel } from '../../../models/video/video-comment.js'
 
-const auditLogger = auditLoggerFactory('comments')
 const videoCommentRouter = express.Router()
+
+// Each comment fans out notifications and ActivityPub deliveries to followers
+// So also limit comment creation per user
+const createCommentRateLimiter = buildRateLimiter({
+  enabled: CONFIG.RATES_LIMIT.CREATE_COMMENT.ENABLED,
+  name: 'create-comment',
+  windowMs: CONFIG.RATES_LIMIT.CREATE_COMMENT.WINDOW_MS,
+  max: CONFIG.RATES_LIMIT.CREATE_COMMENT.MAX,
+  perUserKey: true
+})
 
 videoCommentRouter.get(
   '/:videoId/comment-threads',
@@ -50,24 +64,36 @@ videoCommentRouter.get(
   setDefaultPagination,
   asyncMiddleware(listVideoCommentThreadsValidator),
   optionalAuthenticate,
-  asyncMiddleware(listVideoThreads)
+  asyncMiddleware(allowReplicaReadsToController(listVideoThreads))
 )
 videoCommentRouter.get(
   '/:videoId/comment-threads/:threadId',
   asyncMiddleware(listVideoThreadCommentsValidator),
   optionalAuthenticate,
-  asyncMiddleware(listVideoThreadComments)
+  asyncMiddleware(allowReplicaReadsToController(listVideoThreadComments))
+)
+videoCommentRouter.get(
+  '/:videoId/comments/:commentId/replies',
+  paginationValidator,
+  videoCommentsValidator,
+  setDefaultCommentRepliesSort,
+  setDefaultPagination,
+  optionalAuthenticate,
+  asyncMiddleware(listVideoCommentRepliesValidator),
+  asyncMiddleware(allowReplicaReadsToController(listVideoCommentReplies))
 )
 
 videoCommentRouter.post(
   '/:videoId/comment-threads',
   authenticate,
+  createCommentRateLimiter,
   asyncMiddleware(addVideoCommentThreadValidator),
   asyncRetryTransactionMiddleware(addVideoCommentThread)
 )
 videoCommentRouter.post(
   '/:videoId/comments/:commentId',
   authenticate,
+  createCommentRateLimiter,
   asyncMiddleware(addVideoCommentReplyValidator),
   asyncRetryTransactionMiddleware(addVideoCommentReply)
 )
@@ -171,12 +197,12 @@ async function listVideoThreads (req: express.Request, res: express.Response) {
   return res.json({
     ...getFormattedObjects(resultList.data, resultList.total),
     totalNotDeletedComments: resultList.totalNotDeletedComments
-  } as VideoCommentThreads)
+  })
 }
 
 async function listVideoThreadComments (req: express.Request, res: express.Response) {
   const video = res.locals.videoWithBlacklist
-  const user = res.locals.oauth ? res.locals.oauth.token.User : undefined
+  const user = getAuthUser(res)
 
   let resultList: ResultList<MCommentFormattable>
 
@@ -184,14 +210,22 @@ async function listVideoThreadComments (req: express.Request, res: express.Respo
     const apiOptions = await Hooks.wrapObject({
       video,
       threadId: res.locals.videoCommentThread.id,
+      maxDepth: req.query.maxDepth ?? VIDEO_COMMENTS_TREE.DEPTH.DEFAULT,
+      repliesPerLevel: req.query.repliesPerLevel ?? VIDEO_COMMENTS_TREE.REPLIES_PER_LEVEL.DEFAULT,
       user
     }, 'filter:api.video-thread-comments.list.params')
 
-    resultList = await Hooks.wrapPromiseFun(
-      VideoCommentModel.listThreadCommentsForApi.bind(VideoCommentModel),
-      apiOptions,
-      'filter:api.video-thread-comments.list.result'
-    )
+    const result = await VideoCommentModel.listThreadCommentsForApi(apiOptions)
+
+    // This hook predates the reply tree feature: it historically received `{ total, data }` with the
+    // thread root as `data[0]`, so keep that contract instead of exposing the new `{ comment, total, data }` shape
+    resultList = result.comment
+      ? await Hooks.wrapObject(
+        { total: result.total, data: [ result.comment, ...result.data ] },
+        'filter:api.video-thread-comments.list.result',
+        apiOptions
+      )
+      : { total: 0, data: [] }
   } else {
     resultList = {
       total: 0,
@@ -206,21 +240,66 @@ async function listVideoThreadComments (req: express.Request, res: express.Respo
     })
   }
 
-  return res.json(buildFormattedCommentTree(resultList))
+  const [ comment, ...replies ] = resultList.data
+
+  return res.json(buildFormattedCommentTree({
+    comment,
+    totalChildren: resultList.total,
+    replies
+  }))
+}
+
+async function listVideoCommentReplies (req: express.Request, res: express.Response) {
+  const video = res.locals.videoWithBlacklist
+  const comment = res.locals.videoCommentFull
+  const user = getAuthUser(res)
+
+  let resultList: ResultList<MCommentFormattable>
+
+  if (video.commentsPolicy !== VideoCommentPolicy.DISABLED) {
+    const apiOptions = await Hooks.wrapObject({
+      video,
+      parentCommentId: comment.id,
+      start: req.query.start,
+      count: req.query.count,
+      sort: req.query.sort,
+      maxDepth: req.query.maxDepth ?? VIDEO_COMMENTS_TREE.DEPTH.DEFAULT,
+      repliesPerLevel: req.query.repliesPerLevel ?? VIDEO_COMMENTS_TREE.REPLIES_PER_LEVEL.DEFAULT,
+      user
+    }, 'filter:api.video-comment-replies.list.params')
+
+    resultList = await Hooks.wrapPromiseFun(
+      VideoCommentModel.listRepliesForApi.bind(VideoCommentModel),
+      apiOptions,
+      'filter:api.video-comment-replies.list.result'
+    )
+  } else {
+    resultList = {
+      total: 0,
+      data: []
+    }
+  }
+
+  return res.json({
+    total: resultList.total,
+    data: buildFormattedCommentTrees({ parentCommentId: comment.id, replies: resultList.data })
+  })
 }
 
 async function addVideoCommentThread (req: express.Request, res: express.Response) {
   const videoCommentInfo: VideoCommentCreate = req.body
 
-  const comment = await createLocalVideoComment({
+  const { comment, holdStatus } = await createLocalVideoComment({
     text: videoCommentInfo.text,
     inReplyToComment: null,
     video: res.locals.videoWithRights,
     user: res.locals.oauth.token.User
   })
 
-  Notifier.Instance.notifyOnNewComment(comment)
-  auditLogger.create(getAuditIdFromRes(res), new CommentAuditView(comment.toFormattedJSON()))
+  // The `build-object-automatic-tags` job notifies once the held status of the comment is final
+  if (holdStatus !== 'held-for-auto-tags') Notifier.Instance.notifyOnNewComment(comment)
+
+  auditLog.create(getAuditActorFromRes(res), () => buildCommentAuditEntity(comment.toFormattedJSON(), res.locals.videoWithRights))
 
   Hooks.runAction('action:api.video-thread.created', { comment, req, res })
 
@@ -230,15 +309,17 @@ async function addVideoCommentThread (req: express.Request, res: express.Respons
 async function addVideoCommentReply (req: express.Request, res: express.Response) {
   const videoCommentInfo: VideoCommentCreate = req.body
 
-  const comment = await createLocalVideoComment({
+  const { comment, holdStatus } = await createLocalVideoComment({
     text: videoCommentInfo.text,
     inReplyToComment: res.locals.videoCommentFull,
     video: res.locals.videoWithRights,
     user: res.locals.oauth.token.User
   })
 
-  Notifier.Instance.notifyOnNewComment(comment)
-  auditLogger.create(getAuditIdFromRes(res), new CommentAuditView(comment.toFormattedJSON()))
+  // The `build-object-automatic-tags` job notifies once the held status of the comment is final
+  if (holdStatus !== 'held-for-auto-tags') Notifier.Instance.notifyOnNewComment(comment)
+
+  auditLog.create(getAuditActorFromRes(res), () => buildCommentAuditEntity(comment.toFormattedJSON(), res.locals.videoWithRights))
 
   Hooks.runAction('action:api.video-comment-reply.created', { comment, req, res })
 
@@ -250,13 +331,19 @@ async function removeVideoComment (req: express.Request, res: express.Response) 
 
   await removeComment(comment, req, res)
 
-  auditLogger.delete(getAuditIdFromRes(res), new CommentAuditView(comment.toFormattedJSON()))
+  auditLog.delete(getAuditActorFromRes(res), () => buildCommentAuditEntity(comment.toFormattedJSON(), comment.Video))
 
   return res.sendStatus(HttpStatusCode.NO_CONTENT_204)
 }
 
 async function approveVideoComment (req: express.Request, res: express.Response) {
-  await approveComment(res.locals.videoCommentFull)
+  const comment = res.locals.videoCommentFull
+  const oldCommentAuditEntity = auditLog.snapshot(() => buildCommentAuditEntity(comment.toFormattedJSON(), comment.Video))
+
+  await approveComment(comment)
+
+  comment.heldForReview = false
+  auditLog.update(getAuditActorFromRes(res), () => buildCommentAuditEntity(comment.toFormattedJSON(), comment.Video), oldCommentAuditEntity)
 
   return res.sendStatus(HttpStatusCode.NO_CONTENT_204)
 }

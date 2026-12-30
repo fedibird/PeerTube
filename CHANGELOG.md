@@ -1,11 +1,368 @@
 # Changelog
 
+## v9.0.1
+
+### SECURITY
+
+  * Don't leak proxy credentials in video import log when it fails. Admins must rotate their proxy credentials after the upgrade if instance users are not trusted
+  * Check actor image file extension when importing an account
+  * Only accept UUID for watch video endpoint to prevent video enumeration
+  * Security hardening
+
+### Bug fixes
+
+  * Fix upload speed with HTTP2 in [nginx template](https://github.com/Chocobozzz/PeerTube/commit/3d65169f47f7d59bad4c57cc6c43ef876aa665ba)
+  * Fix broken search index when auto block based on auto tags is enabled
+  * Fix bad channel sync UX when rate limit is reached
+  * Fix player crash after multiple seeks
+  * Fix broken CSP when object storage is enabled
+  * Correctly auto-block a live using automatic tags
+  * Prevent crash on invalid RTMP stream
+  * Fix broken live on fast restream when object storage and runners are enabled
+  * Fix plugin logs not written in log file
+
+
+## v9.0.0
+
+### IMPORTANT NOTES
+
+  * PeerTube REST API and the web admin require admin password confirmation for sensitive admin actions (plugin installation, user role change, etc.). This can be disabled in YAML config: `security.password_confirmation.enabled`
+  * Supported NodeJS versions are `>= 22.22 and < 23` or `>= 24 and < 25`
+  * PeerTube now uses `pnpm` 12. Your `pnpm` version should automatically download the latest version when `pnpm install` is run, but if you see an error please upgrade `pnpm`
+  * Many new object storage sections were added to support more object types: `object_storage.avatars`, `object_storage.thumbnails`, `object_storage.storyboards`, `object_storage.torrents`, `object_storage.uploads`, `object_storage.staging`, `object_storage.cache` and `object_storage.redundancy`.
+    If you use object storage, you must configure them (bucket name, prefix, base URL) before running v9.0.
+    Existing local files can then be moved to object storage using `npm run create-move-file-storage-job -- --to-object-storage --all`
+  * The upgrade script changed (effective when upgrading **from v9.0** to a later version):
+    * It now checks the GPG signature of the release, using a new key dedicated to PeerTube releases (fingerprint `0336 DF98 1C56 F778 51CC  4FB7 3BEF 14A3 B157 4BA7`)
+    * For now, it only displays a warning if the check fails. Set `PEERTUBE_UPGRADE_SIGNATURE_CHECK=require` to refuse unsigned releases (future default) or `PEERTUBE_UPGRADE_SIGNATURE_CHECK=skip` to skip the check
+  * Breaking changes for REST API client developers: `POST /api/v1/abuses` now checks that the user can see the reported comment and its video
+    * To report a comment of an unlisted video, send the video UUID in `comment.videoUUID`
+    * To report a comment of a password protected video, send the video password in the `x-peertube-video-password` header
+    * Held for review comments can only be reported by their author, the video owner and moderators
+
+### SECURITY
+
+  * **high** Don't allow an instance serve a crafted remote file (caption, torrent or redundancy HLS file) to impersonate actors of this instance and modify its videos federated on other instances [GHSA-jfc8-r6m8-6283](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-jfc8-r6m8-6283). Thanks to [Tibic4](https://github.com/Tibic4) for the report
+  * **moderate** Prevent ActivityPub DDOS using the icons of remote videos, playlists or watch sections [GHSA-mxgh-c732-wwcr](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-mxgh-c732-wwcr). Thanks to EZO Labs Security for the report
+  * **moderate** Prevent enumeration of the viewer stats (location, watch sections) federated to the origin server of remote videos [GHSA-6xh3-p6f3-pmf3](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-6xh3-p6f3-pmf3). Thanks to Wei Wang (王威) from China Academy of Information and Communications Technology (CAICT) for the report
+  * **moderate** Limit the number of remote redundancies accepted per video, so a remote actor can no longer flood a public video with dead redundancy URLs that delay its playback for every viewer [GHSA-jxc3-r396-8h8v](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-jxc3-r396-8h8v). Thanks to [Lubin Leclanche (Leclanche Web)](https://leclancheweb.fr/) for reporting it
+  * **moderate** Revoke password reset links on email/password change [GHSA-v25j-2v5j-j8rw](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-v25j-2v5j-j8rw). Thanks to EZO Labs Security for the report
+  * **low** Fix ActivityPub response cache replaying a video fetched by its owner to anonymous users, which could leak the UUID of an unlisted video from its numeric ID [GHSA-4r63-7f5h-5ccm](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-4r63-7f5h-5ccm). Thanks to Fabian Hardel for reporting it
+  * Security hardening
+
+### NGINX
+
+ * NGINX template has been updated to support horizontal scalability. Update your configuration as [stated in the upgrade documentation](https://docs.joinpeertube.org/install/any-os#update-nginx-configuration)
+
+### Configuration
+
+*This section is not exhaustive*
+
+  * `open_telemetry.tracing.jaeger_exporter` has been changed to `open_telemetry.tracing.otlp_exporter`
+  * `database.read_replicas` to configure PostgreSQL read replicas (see *Features*)
+  * New `object_storage` sections (see *IMPORTANT NOTES*)
+  * `video_file.lifecycle` to automatically prune video files
+  * `tracker.urls` to configure an external remote tracker to handle large amount of viewers using P2P
+  * `redundancy.videos.timeout` to configure max redundancy timeout https://github.com/Chocobozzz/PeerTube/pull/7778
+  * `log.audit.enabled` to disable audit log https://github.com/Chocobozzz/PeerTube/pull/7777 and `log.audit.max_age` to configure audit log retention
+  * `security.password_confirmation.enabled` and `rates_limit.password_confirmation` to configure admin password confirmation
+  * `live.ping` and `live.ping_timeout` to configure ping and ping timeout of RTMP streams https://github.com/Chocobozzz/PeerTube/pull/7846
+  * `transcoding.fps.max` now also applies to the max resolution file
+
+
+### Plugins/Themes/Embed API
+
+  * **Important** With the introduction of horizontal scalability in PeerTube, your plugin can be instantiated on multiple independent processes.
+  You must take this into account when you develop your plugin. For example, don't store things in process memory between HTTP requests, since a request can be handled by another process.
+  * **Important** When object storage is enabled, uploaded video files are staged in object storage. If a plugin uses `filter:api.video.upload.accept.result` or `filter:api.video.update-file.accept.result`, PeerTube downloads the staged file on the local disk (`videoFile.path`) during the upload request so the plugin can read it, which may time out for big files.
+  This behavior is deprecated: in PeerTube v10, `videoFile.path` will not be available anymore for staged files. Plugins that need the file content must read it from `videoFile.url`, a temporary URL of the staged file set when the upload is staged in object storage
+  * Add server plugin hooks (https://docs.joinpeertube.org/api/plugins):
+    * `filter:api.account.get.result`
+    * `filter:api.config.about.get.result`
+    * `filter:api.recommendations.videos.list.params` & `filter:api.recommendations.videos.list.result` https://github.com/Chocobozzz/PeerTube/pull/7633
+    * `filter:api.video.duplicate.video-attribute.result` & `action:api.video.duplicated` https://github.com/Chocobozzz/PeerTube/pull/7813
+    * `filter:video.ownership-change.release-auto-blacklist.result`
+    * `filter:transcription.transcriber.result` to provide a custom transcriber https://github.com/Chocobozzz/PeerTube/pull/7808
+    * `filter:sitemap.pages.list.result` https://github.com/Chocobozzz/PeerTube/pull/7848
+    * `action:live.video.segment.created`
+  * Add request headers to `filter:api.user.signup.allowed.result` and `filter:api.user.request-signup.allowed.result` hook params
+  * Add server plugin helpers:
+    * `peertubeHelpers.user.removeUser` to delete a user
+    * `peertubeHelpers.server.getProcessRole()` to get the role (`primary` or `secondary`) of the current PeerTube process
+    * `peertubeHelpers.server.callPrimary()`, with `registerPrimaryHandler()`, to run code on the primary process
+  * Add `trigger` and `currentTags` to auto tagger handler params, so plugins can skip analyzing content that did not change
+  * Add new client plugin id selectors:
+    * `#plugin-selector-profile-form-username-field-group` & `#plugin-selector-profile-form-description-field-group` https://github.com/Chocobozzz/PeerTube/pull/7769
+  * Add `input-radio` type to plugin form fields https://github.com/Chocobozzz/PeerTube/pull/7849
+
+### Custom markup API
+
+*Documentation: https://docs.joinpeertube.org/api/custom-client-markup*
+
+  * Add `<peertube-hero>` element to inject a large banner with a title and a description
+  * Add `<peertube-card>` element to inject a block with a title and a description
+  * Add support for `data-playlist-id` filter for `<peertube-videos-list>` element https://github.com/Chocobozzz/PeerTube/pull/7822
+  * Add `data-more-href`, `data-more-path`, `data-more-label` to `<peertube-videos-list>` to display a "More" button below the list
+  * Add `data-path` to `<peertube-button>` to reference a local link
+
+### Features
+
+  * :tada: Introduce horizontal scalability :tada:
+    * Secondary nodes can be run on the same server or on a remote server to take most of the HTTP traffic off the main process
+    * PostgreSQL replicas can be configured so PeerTube uses them for routes that consume PostgreSQL CPU (video listing, search, etc.)
+    * See the dedicated documentation for more information: https://docs.joinpeertube.org/horizontal-scalability
+  * :tada: Object storage support for actor images (avatars/banners), thumbnails, storyboards, torrents and uploads :tada:
+  * :tada: Add video files lifecycle management so PeerTube can automatically prune video files depending on criteria ("no views for 6 months", for example) :tada:
+  * :tada: Allow video makers to save the result of the Studio into a new video :tada: https://github.com/Chocobozzz/PeerTube/pull/7813
+  * :tada: PeerTube logo reshaping :tada:
+  * Audit log system re-architecture:
+    * Log entries are now written in the database to support horizontal scalability
+    * Audit system now logs almost all available actions users can make on a PeerTube platform
+    * Admins can easily filter audit logs in the UI, using the dedicated *Audit logs* page
+  * Allow video makers to decide what videos are recommended when viewers watch their video: (any/same instance/same channel) https://github.com/Chocobozzz/PeerTube/pull/7633
+  * Add *AI usage* information that video makers can fill to specify if the video was generated using AI
+    * Multiple nuances: *Generated by AI* / *Containing AI-generated content* / *No AI-generated content*
+    * A badge is displayed in video miniatures and video watch page if the video has been generated by AI
+    * Users can automatically filter videos that declare AI usage
+  * Add *Commercial content* metadata to videos that video makers can fill
+    * Multiple nuances: *Paid partnership* / *Promotional content* / *None*
+    * A text is displayed in the video player for a few seconds if the video declares a paid partnership or a promotional content
+  * Require admin password confirmation for sensitive admin actions
+  * Add default user filters for categories and video types (VOD/lives) so they are applied in all pages that list videos (like we already do with video languages)
+  * Admins can choose to display scheduled lives in *Browse videos* page https://github.com/Chocobozzz/PeerTube/pull/7825
+  * Add ability for admins to translate their instance metadata (terms, description, code of conduct, etc.)
+  * Add a captions badge on video miniatures if the video contains a subtitle in the user's language
+  * Add *Captions* column when listing *My videos* (hidden by default)
+  * Improve SEO
+    * Improve content seen by crawlers by rendering important content in server
+    * Split sitemap to reference all available URLs on big instances
+    * Do not lazy load the video poster for crawlers
+  * Support Internationalized Domain Name for instance hosts https://github.com/Chocobozzz/PeerTube/pull/7834
+  * Add Podcasting 2.0 chapters support to podcast feeds https://github.com/Chocobozzz/PeerTube/pull/7850
+  * Support 2FA for authentication plugins that use username/password (LDAP for example) https://github.com/Chocobozzz/PeerTube/pull/7773
+  * Allow filtering comments feed on local videos and local comments https://github.com/Chocobozzz/PeerTube/pull/7827
+  * Allow admins to filter videos by privacy in *Admin Videos Overview*
+  * Display minimum duration before counting a view configured by the instance https://github.com/Chocobozzz/PeerTube/pull/7821
+  * SQL and index optimizations
+  * Improve federation compatibility with other ActivityPub software (follows, undo, flags...)
+
+### Bug fixes
+
+  * Fix broken HLS playlist FLAC and unknown audio codecs https://github.com/Chocobozzz/PeerTube/pull/7852
+  * Keep the 3D packing of videos that declare it in their container https://github.com/Chocobozzz/PeerTube/pull/7816
+  * Keep the order of imported videos with channel synchronization
+  * Fix crash when handling broken RTMP stream
+  * Fix RTMP crash with stream id = 0
+  * Fix peers metric
+  * Fix desync audio for some live replays
+  * Fix studio edition with latest ffmpeg versions
+  * Fix zombie live streams
+  * Skip the too long password check of auth plugins that support username/password https://github.com/Chocobozzz/PeerTube/pull/7828
+  * Fix keyboard shortcut with non latin keys
+  * Don't notify on empty generated subtitle
+  * Format dates using the appropriate locale region
+  * Fix retrying video import by admin
+  * Don't run youtube-dl auto update if HTTP video import is disabled https://github.com/Chocobozzz/PeerTube/pull/7838
+  * Fix audio bitrate of transcoded files: keep the input bitrate, capped to 128kbps for resolutions below 480p
+  * Don't lock emails/usernames of rejected registrations
+  * Fix registration when a plugin requires approval and no registration reason is provided
+  * Fix default value of registration email delivery checkbox https://github.com/Chocobozzz/PeerTube/pull/7891
+  * Fix redundancy of videos with split audio/video https://github.com/Chocobozzz/PeerTube/pull/7869
+  * Fix display name sort of channel and playlist search https://github.com/Chocobozzz/PeerTube/pull/7866
+  * Fix plugin cache invalidation when updating/reinstalling a plugin
+  * Fix disabled admin config fields that prevent form validation
+  * Stay on page when closing the leave page modal https://github.com/Chocobozzz/PeerTube/pull/7883
+  * Fix hidden chapters tooltip on some web browsers
+  * More robust timecode detection in descriptions/comments
+
+
+## v8.3.2
+
+### SECURITY
+
+ * **critical** Upgrade vulnerable `sharp` (image processing dependency) that can lead to a RCE with a special crafted SVG file [GHSA-wq5f-xc86-pv6w](https://github.com/advisories/GHSA-wq5f-xc86-pv6w). Thanks to [unoptimizedthoughts](https://github.com/unoptimizedthoughts) for reporting it
+ * **high** Fix federation vulnerability where a remote attacker could exploit the redirection of cached remote objects to impersonate actors of another instance and modify its videos federated on an instance [GHSA-5j4v-77rx-h5qg](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-5j4v-77rx-h5qg)
+
+### Bug Fixes
+
+ * Update whisper-ctranslate2 package to fix installation on Python 3.12+
+ * Fix channel deletion cancel showing success message [#7837](https://github.com/Chocobozzz/PeerTube/pull/7837)
+ * Fix podcast feed `podcast:medium` value with `audio` enclosure preference
+ * Fix audio download with a webp thumbnail [#7833](https://github.com/Chocobozzz/PeerTube/pull/7833)
+ * Fix crash when remote video has no likes/dislikes collections [#7836](https://github.com/Chocobozzz/PeerTube/pull/7836)
+ * Limit resource usage when generating thumbnails
+
+
+## v8.3.1
+
+### SECURITY
+
+ * **critical** Fix potential XSS with remote storyboard in SVG format [GHSA-jwcf-xj6w-xqm5](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-jwcf-xj6w-xqm5)
+ * **high** Do not allow moderators to act on 2FA/token sessions of other moderators/admins [GHSA-xpw4-mxj2-rj8x](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-xpw4-mxj2-rj8x)
+ * **moderate** Prevent private video metadata leak [GHSA-4hwq-4jr6-w3gg](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-4hwq-4jr6-w3gg)
+ * **moderate** Prevent ActivityPub DDOS [GHSA-r8wm-f869-fpw3](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-r8wm-f869-fpw3)
+ * **moderate** Fix SSRF for webfinger, HTTP video import and JSON-LD context resolver [GHSA-xgcr-r7cv-7xhv](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-xgcr-r7cv-7xhv)
+ * Security hardening
+
+### Bug fixes
+
+ * Force video encoding if there are rotation info
+ * Fix broken studio on only intro/outro/cut task
+ * Fix broken sorts/invalid sort checkers for channel syncs and ownership changes
+ * Fix downloading a download-protected video for admins
+ * Fix broken email title in some emails
+ * Fix broken notification window if the list contains a broken change ownership notification
+ * Fix table pagination after a search
+ * Include muted muted videos when admins/moderators display all videos of an account/channel
+
+
+## v8.3.0
+
+### IMPORTANT NOTES
+
+  * If your instance has many videos (local or federated) in the database, automatic migrations at next startup can take several minutes to finish. Plan for a short period of downtime during this upgrade
+  * You need to manually execute a migration script **after upgrading**, while PeerTube is running and the database migration is complete (`Migrations finished. New migration version schema: 1125` in PeerTube startup logs):
+    * Classic installation: `cd /var/www/peertube/peertube-latest && sudo -u peertube NODE_CONFIG_DIR=/var/www/peertube/config NODE_ENV=production node dist/scripts/migrations/peertube-8.3.js`
+    * Docker installation: `cd /var/www/peertube-docker && docker compose exec -u peertube peertube node dist/scripts/migrations/peertube-8.3.js`
+ * PeerTube requires PostgreSQL >= 14
+ * Comment API change: `GET /api/v1/videos/{id}/comment-threads/{threadId}` no longer returns the full comment tree
+    * It now returns at most 10 direct replies per comment, down to 5 levels of nesting, by default
+    * Each node in the returned tree now has a `totalChildren` field: compare it against `children.length` to know if replies were cut off
+    * To fetch the rest, call the new endpoint: `GET /api/v1/videos/{id}/comments/{commentId}/replies`
+    * If you're a plugin author: `filter:api.video-thread-comments.list.result` now sees only the truncated tree. Two new hooks, `filter:api.video-comment-replies.list.params` / `.result`, cover the new replies endpoint
+  * v8.3.0-rc.1 introduced a bug in the upgrade script: the database backup step fails, which stops the upgrade. To upgrade from v8.3.0-rc.1 (classic installation):
+    * Replace the upgrade script with the fixed one: `cd /var/www/peertube/peertube-latest && sudo -H -u peertube curl -fsSL -o dist/scripts/upgrade.sh https://raw.githubusercontent.com/Chocobozzz/PeerTube/13c16ec0e80a16f3d98b6d0e2c2942c1c22513dc/server/scripts/upgrade.sh` and then run the upgrade script as usual
+    * Or upgrade manually: https://github.com/Chocobozzz/PeerTube/blob/develop/support/doc/production.md#upgrade
+
+### SECURITY
+
+ * Prevent a moderator to change user role. Thanks to Infinit3i for reporting it
+ * Security hardening:
+    * Time safe comparison when checking email verification strings
+    * Prevent replaying an email check request
+    * Don't leak account existence in the login endpoint
+    * Introduce per-account rate limiting for abuse creation and comment creation
+    * Add specific rate limit for "Confirm token" endpoints (reset password, verify email, confirm 2FA)
+    * Introduce account login lockout, disabled by default, when there are too many failed attempts for a specific account across multiple IPs. An email is sent to the account owner when the account login is locked
+    * Migrate OTP encryption to GCM
+    * Add `nosniff` `X-Content-Type-Options` HTTP response header
+    * Sanitize uploaded SVG files (SVG uploads are only allowed via admin endpoints for now)
+    * Force downloading SVG files using the `Content-Disposition` header to prevent XSS injections
+
+### Sysadmin
+
+ * A JSON Schema is available for the YAML configuration in `config/config-schema.json`
+
+### Configuration
+
+*This section is not exhaustive*
+
+ * Add explicit Redis socket configuration in `redis.socket` to provide the redis socket path
+ * Add `user.allow_cross_provider_auth` configuration to support multiple auth plugins for the same PeerTube user [#7655](https://github.com/Chocobozzz/PeerTube/pull/7655)
+ * Add opt-in configuration to automatically add the username and HTTP request id as tags in the log file: `log.tag_requests`
+ * Add `enabled` configuration to every `rates_limit` section, so a specific rate limiter can be disabled [#6089](https://github.com/Chocobozzz/PeerTube/issues/6089)
+
+### Plugins/Themes/Embed API
+
+ * Add server plugin hooks (https://docs.joinpeertube.org/api/plugins):
+    * `filter:api.video-comment-replies.list.params` and `filter:api.video-comment-replies.list.result` for the new `/api/v1/videos/{id}/comments/{commentId}/replies` comment endpoint
+ * Add client plugin hooks (https://docs.joinpeertube.org/api/plugins):
+    * `filter:api.video-watch.video-comment-replies.list.params` and `filter:api.video-watch.video-comment-replies.list.result` when loading more replies of a comment
+ * Add server plugin helpers:
+    * `peertubeHelpers.email.createJob({ ... })` to send an email
+    * `peertubeHelpers.videos.updateVideo({ ... })` to update video metadata
+    * `peertubeHelpers.videos.withFile({ ... })` to fetch a video file
+ * Add server registration features to add automatic tags to videos or comments:
+    * `registerCommentAutoTagger: (options: RegisterCommentAutoTaggerOptions) => void`
+    * `registerVideoAutoTagger: (options: RegisterVideoAutoTaggerOptions) => void`
+    * `unregisterCommentAutoTagger: (options: RegisterCommentAutoTaggerOptions) => void`
+    * `unregisterVideoAutoTagger: (options: RegisterVideoAutoTaggerOptions) => void`
+ * Add support for `externalId` when returning the user from an auth plugin, so it no longer needs to rely on the user's email to map the auth provider user to a PeerTube user
+ * Add support for `language` when returning the user from an auth plugin
+ * Expose `req.cookies` in the `onLogout` hook of the `registerExternalAuth` plugin helper
+
+### Features
+
+ * :tada: Add ability to subscribe to a remote blocklist to automatically mute/unmute accounts and servers :tada:
+    * New *Moderation → Blocklist → Subscriptions* admin page to add/remove blocklist subscriptions and see their sync state
+    * Subscriptions are periodically refreshed, automatically muting/unmuting accounts and servers to match the remote list
+    * Add a notification when a subscription sync mutes or unmutes accounts/servers
+    * Expose your own instance's blocklist as a public log (`blocklist.public_log.enabled` configuration) so other admins can subscribe to it
+ * :tada: Add ability to subscribe to a remote watched words list, at both the platform and account level :tada:
+    * New *Moderation → Watched words → Subscriptions* admin page (instance-wide lists) and a matching subscriptions page in *My library* (per-account lists) to add/remove subscriptions and see their sync state and imported word count
+    * Subscribed lists are periodically fetched and synchronized, automatically adding/removing words
+    * Existing videos and comments are automatically re-tagged in the background when a subscribed list changes
+ * :tada: Admins can configure automatic tag policies to automatically block videos with a specific label :tada:
+ * Add ability for moderators to set an internal note on blocked videos
+ * Send an email notification on account login from a new device [#7737](https://github.com/Chocobozzz/PeerTube/pull/7737)
+ * Add bulk actions to add/remove videos in a playlist in *My Videos*
+ * Add ability to bulk update some video metadata in *My Videos* and *Admin Videos Overview*
+ * Add ability for users to retry video imports and filter them by *State*
+ * Users can specify the default privacy for imported videos of a channel synchronization
+ * Admins/moderators have a special channel picker when updating a video, so they can easily move any local video to another user's channel
+ * Admins can cancel a local transcoding job
+ * Allow users to choose the stats interval when listing their channels [#7750](https://github.com/Chocobozzz/PeerTube/pull/7750)
+ * Add "Nobody can embed this video" setting to videos [#7716](https://github.com/Chocobozzz/PeerTube/pull/7716)
+ * Improve local video search by allowing search through the first 1000 characters of descriptions [#7612](https://github.com/Chocobozzz/PeerTube/pull/7612)
+ * Various SEO improvements, including a `lastmod` field in sitemap entries [#7738](https://github.com/Chocobozzz/PeerTube/pull/7738)
+ * Support the `host-meta` well-known endpoint for remote subscriptions
+ * Transcription widget:
+    * Make the transcription widget header sticky to ensure the search function remains easily accessible
+    * Don't auto-scroll transcription to the current segment after a manual user scroll
+    * Add a "Sync with video" button after a manual user scroll to restore auto scroll
+    * Restore transcription widget when refreshing the page
+ * Improve podcast UX for channels:
+    * Add a new "Podcast" page when managing a channel to display podcast URLs and information
+    * The channel now accepts a "Public email" configuration so that the user's email address is not used
+ * UI & accessibility:
+    * Improve video stats styling and add quick date filters
+    * Fade player when video is paused and user becomes inactive [#7725](https://github.com/Chocobozzz/PeerTube/pull/7725)
+    * Underline badges that are filters or links
+    * Improve video miniature accessibility when listing videos
+    * Add `...` suffix to actions that lead to another step
+    * Improve notifier error message when server returns a `502` HTTP status
+    * Hide non-existing metadata in the video watch page
+ * Performance:
+    * Faster comment rendering in the web browser
+    * Limit the number of replies when fetching replies of a thread
+    * Reduce number of rows returned by the user SQL query
+    * Reduce server CPU usage when handling multiple lives with a large DVR window
+
+
+### Bug fixes
+
+ * Stick live to 1x playback rate
+ * Correctly cleanup lives on error
+ * Prevent memory leak in the live segment sha store
+ * Use correct CSS variable for big play button color [#7733](https://github.com/Chocobozzz/PeerTube/pull/7733)
+ * Fix juddery video with variable fps input
+ * Abort ffmpeg and HTTP requests on job timeout
+ * Fix broken byte range request support for video download endpoints when throttling is enabled
+ * Owner/admin can bypass the download enabled setting
+ * Fix S3 base url with forced path style
+ * Prevent duplicated thumbnails
+ * Support federation to other fediverse platforms that do not support the shared inbox
+ * More robust channel sync: don't miss videos on the next sync when the previous one was aborted because of a sync error
+ * Fix videos feed sort for playlists and respect `originallyPublishedAt` for videos
+ * Fix broken views on an instance if the GeoIP request is stuck
+ * Don't notify again when a video is re-published
+ * Allow admin to update the default "Prevent email from being sent to the user" behaviour when processing a registration request
+ * Add all user attributes to audit logs on create/update [#7695](https://github.com/Chocobozzz/PeerTube/pull/7695)
+ * Correctly hide the mobile message if disabled by the admin
+ * Fix missing sourcemap asset requests [#7696](https://github.com/Chocobozzz/PeerTube/pull/7696)
+ * Improve Redis connection resilience for BullMQ job queue [#7775](https://github.com/Chocobozzz/PeerTube/pull/7775)
+
+
 ## v8.2.4
 
 ### SECURITY
 
-This release addresses vulnerabilities ranging from medium to high severity affecting PeerTube **<= 8.2.3**.
-In a few days, this changelog will be updated to disclose the vulnerabilities.
+This release addresses vulnerabilities ranging from medium to high severity affecting PeerTube **<= 8.2.3**. Security hardening is also included.
+
+ * **high** Unauthenticated ActivityPub Actor URL/key rebinding enables local playlist takeover in PeerTube [GHSA-37jf-59fg-9hpr](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-37jf-59fg-9hpr). Thanks to [D0HY30N](https://github.com/D0HY30N) for the report
+ * **medium** Email-verification bypass via client-controlled isPendingEmail parameter [GHSA-wp9f-cmff-p8r2](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-wp9f-cmff-p8r2). Thanks to Felipe Faria from BluckerTV for the report
+ * Add more security checks and receiving remote views/downloads
+ * Refuse to display channel stats using `withStats` query parameter to other users/anonymous
 
 
 ## v8.2.3
@@ -57,7 +414,7 @@ We strongly recommend all administrators upgrade immediately.
 
 ### SECURITY
 
-This release addresses vulnerabilities ranging from medium to high severity affecting PeerTube **<= 8.2.2**. Security hardening is also included.
+This release addresses vulnerabilities ranging from medium to high severity affecting PeerTube **<= 8.2.1**. Security hardening is also included.
 
  * **critical** Ensure actor that signs the activity and the video are on the same host when receiving an `Update` activity [GHSA-g9p4-f7h8-hc86](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-g9p4-f7h8-hc86)
  * **high** Check HLS filename when proxifying HLS files from object storage [GHSA-93rr-g3x2-ffv4](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-93rr-g3x2-ffv4)
@@ -282,7 +639,7 @@ If you cannot upgrade to v8.1.8:
 
 ### IMPORTANT NOTES
 
- * Follow v8.1.0 IMPORTANT NOTES if you upgrade from PeerTube <= v8.0.2
+ * Follow v8.1.0 IMPORTANT NOTES if you upgrade from PeerTube <= v8.0.2 [GHSA-pqr4-34h8-g39x](https://github.com/Chocobozzz/PeerTube/security/advisories/GHSA-pqr4-34h8-g39x)
 
 ### SECURITY
 

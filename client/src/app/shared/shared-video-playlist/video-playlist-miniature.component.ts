@@ -1,16 +1,19 @@
 import { NgClass } from '@angular/common'
-import { Component, OnInit, booleanAttribute, inject, input } from '@angular/core'
+import { Component, OnInit, booleanAttribute, inject, input, ChangeDetectionStrategy } from '@angular/core'
 import { MarkdownService } from '@app/core'
+import { getDefaultThumbnailUrl } from '@app/helpers'
 import { LinkType } from '@pt-types'
 import { LinkComponent } from '../shared-main/common/link.component'
 import { FromNowPipe } from '../shared-main/date/from-now.pipe'
 import { VideoPlaylist } from './video-playlist.model'
+import { DisplayHandlePipe } from '@app/shared/shared-main/common/display-handle.pipe'
 
 @Component({
   selector: 'my-video-playlist-miniature',
   styleUrls: [ './video-playlist-miniature.component.scss' ],
   templateUrl: './video-playlist-miniature.component.html',
-  imports: [ NgClass, LinkComponent, FromNowPipe ]
+  changeDetection: ChangeDetectionStrategy.Eager,
+  imports: [ NgClass, LinkComponent, FromNowPipe, DisplayHandlePipe ]
 })
 export class VideoPlaylistMiniatureComponent implements OnInit {
   private markdownService = inject(MarkdownService)
@@ -28,6 +31,10 @@ export class VideoPlaylistMiniatureComponent implements OnInit {
 
   readonly linkType = input<LinkType>('internal')
 
+  // Level of the playlist title in the page heading hierarchy (renders role="heading" + aria-level instead of a real h1-h6 tag,
+  // since the miniature can be reused at different nesting depths depending on the page)
+  readonly headingLevel = input<number>(undefined)
+
   ownerRouterLink: any
   ownerHref: string
   ownerTarget: string
@@ -37,6 +44,9 @@ export class VideoPlaylistMiniatureComponent implements OnInit {
   playlistTarget: string
 
   playlistDescription: string
+
+  // Thumbnail URL we couldn't fetch, replaced by a placeholder
+  private failedThumbnailUrl: string
 
   async ngOnInit () {
     this.buildPlaylistUrl()
@@ -101,6 +111,13 @@ export class VideoPlaylistMiniatureComponent implements OnInit {
 
   getPlaylistThumbnailUrl () {
     // Keep it sync with image size requested by the SASS file
-    return this.playlist().getThumbnailUrl(280)
+    const url = this.playlist().getThumbnailUrl(280)
+    if (url === this.failedThumbnailUrl) return getDefaultThumbnailUrl()
+
+    return url
+  }
+
+  onThumbnailError () {
+    this.failedThumbnailUrl = this.playlist().getThumbnailUrl(280)
   }
 }

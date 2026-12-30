@@ -54,7 +54,12 @@ export const UserNotificationType = {
 
   CHANNEL_OWNERSHIP_CHANGED_REQUEST: 29,
   CHANNEL_OWNERSHIP_CHANGED_ACCEPTED: 30,
-  CHANNEL_OWNERSHIP_CHANGED_REJECTED: 31
+  CHANNEL_OWNERSHIP_CHANGED_REJECTED: 31,
+
+  AUTOMATIC_BLOCKLIST_UPDATE: 32,
+
+  MY_VIDEO_STUDIO_EDITION_ERROR: 33,
+  MY_VIDEO_DUPLICATION_ERROR: 34
 } as const
 
 export type UserNotificationType_Type = typeof UserNotificationType[keyof typeof UserNotificationType]

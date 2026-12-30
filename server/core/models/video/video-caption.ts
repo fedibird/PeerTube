@@ -1,7 +1,8 @@
 import { removeVTTExt } from '@peertube/peertube-core-utils'
 import { FileStorage, type FileStorageType, VideoCaption, VideoCaptionObject } from '@peertube/peertube-models'
 import { buildUUID } from '@peertube/peertube-node-utils'
-import { generateCaptionObjectStorageKey, generateHLSObjectStorageKey } from '@server/lib/object-storage/keys.js'
+import { removeCachedFile } from '@server/lib/object-storage/cache.js'
+import { generateCommonFileObjectStorageKey, generateHLSObjectStorageKey } from '@server/lib/object-storage/keys.js'
 import { buildObjectStoragePublicFileUrl } from '@server/lib/object-storage/urls.js'
 import { removeCaptionObjectStorage, removeHLSFileObjectStorageByFilename } from '@server/lib/object-storage/videos.js'
 import { VideoPathManager } from '@server/lib/video-path-manager.js'
@@ -34,12 +35,14 @@ import {
   UpdatedAt
 } from 'sequelize-typescript'
 import { isVideoCaptionLanguageValid } from '../../helpers/custom-validators/video-captions.js'
-import { logger } from '../../helpers/logger.js'
+import { createLogger } from '../../helpers/logger.js'
 import { CONFIG } from '../../initializers/config.js'
 import { CONSTRAINTS_FIELDS, FILES_CACHE, LAZY_STATIC_PATHS, VIDEO_TEXT_LANGUAGES, WEBSERVER } from '../../initializers/constants.js'
 import { SequelizeModel, buildWhereIdOrUUID, doesExist, throwIfNotValid } from '../shared/index.js'
 import { VideoStreamingPlaylistModel } from './video-streaming-playlist.js'
 import { VideoModel } from './video.js'
+
+const logger = createLogger()
 
 export enum ScopeNames {
   CAPTION_WITH_VIDEO = 'CAPTION_WITH_VIDEO'
@@ -266,8 +269,8 @@ export class VideoCaptionModel extends SequelizeModel<VideoCaptionModel> {
     return VIDEO_TEXT_LANGUAGES[language] || 'Unknown'
   }
 
-  static generateCaptionName (language: string) {
-    return `${buildUUID()}-${language}.vtt`
+  static generateCaptionName (language: string, uuid = buildUUID()) {
+    return `${uuid}-${language}.vtt`
   }
 
   static generateM3U8Filename (vttFilename: string) {
@@ -359,8 +362,10 @@ export class VideoCaptionModel extends SequelizeModel<VideoCaptionModel> {
   }
 
   async removeCaptionFile (this: MVideoCaption) {
-    if (this.cached) {
-      await remove(this.getFSFileCachedPath())
+    if (!this.isLocal()) {
+      if (!this.cached) return
+
+      await removeCachedFile({ type: 'VIDEO_CAPTIONS', filename: this.filename, storage: this.storage, fsPath: this.getFSFileCachedPath() })
     } else if (this.storage === FileStorage.OBJECT_STORAGE) {
       await removeCaptionObjectStorage(this)
     } else {
@@ -376,7 +381,7 @@ export class VideoCaptionModel extends SequelizeModel<VideoCaptionModel> {
 
     // M3U8 is proxified by our our instance, not cached
 
-    if (this.storage === FileStorage.OBJECT_STORAGE) {
+    if (this.isLocal() && this.storage === FileStorage.OBJECT_STORAGE) {
       await removeHLSFileObjectStorageByFilename(hls.Video, this.m3u8Filename)
     } else {
       await remove(this.getFSM3U8Path(this.Video))
@@ -391,7 +396,7 @@ export class VideoCaptionModel extends SequelizeModel<VideoCaptionModel> {
     if (this.isLocal() && this.storage === FileStorage.OBJECT_STORAGE) {
       return buildObjectStoragePublicFileUrl({
         bucket: CONFIG.OBJECT_STORAGE.CAPTIONS,
-        key: generateCaptionObjectStorageKey(this.filename)
+        key: generateCommonFileObjectStorageKey('captions', this.filename)
       })
     }
 

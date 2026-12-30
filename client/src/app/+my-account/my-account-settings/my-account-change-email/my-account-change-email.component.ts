@@ -1,13 +1,13 @@
 import { CommonModule, NgClass } from '@angular/common'
-import { Component, OnInit, inject } from '@angular/core'
+import { ChangeDetectionStrategy, Component, OnInit, inject } from '@angular/core'
 import { FormsModule, ReactiveFormsModule } from '@angular/forms'
 import { AuthService, ServerService, UserService } from '@app/core'
+import { REQUIRED_EMAIL_VALIDATOR } from '@app/shared/form-validators/common-validators'
 import { LOGIN_PASSWORD_VALIDATOR } from '@app/shared/form-validators/login-validators'
-import { USER_EMAIL_VALIDATOR } from '@app/shared/form-validators/user-validators'
 import { FormReactive } from '@app/shared/shared-forms/form-reactive'
 import { FormReactiveService } from '@app/shared/shared-forms/form-reactive.service'
 import { AlertComponent } from '@app/shared/shared-main/common/alert.component'
-import { HttpStatusCode, User } from '@peertube/peertube-models'
+import { HttpStatusCode, User, UserRole } from '@peertube/peertube-models'
 import { forkJoin } from 'rxjs'
 import { tap } from 'rxjs/operators'
 import { InputTextComponent } from '../../../shared/shared-forms/input-text.component'
@@ -16,6 +16,7 @@ import { InputTextComponent } from '../../../shared/shared-forms/input-text.comp
   selector: 'my-account-change-email',
   templateUrl: './my-account-change-email.component.html',
   styleUrls: [ './my-account-change-email.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [ CommonModule, FormsModule, ReactiveFormsModule, NgClass, InputTextComponent, AlertComponent ]
 })
 export class MyAccountChangeEmailComponent extends FormReactive implements OnInit {
@@ -31,7 +32,7 @@ export class MyAccountChangeEmailComponent extends FormReactive implements OnIni
 
   ngOnInit () {
     this.buildForm({
-      'new-email': USER_EMAIL_VALIDATOR,
+      'new-email': REQUIRED_EMAIL_VALIDATOR,
       'password': LOGIN_PASSWORD_VALIDATOR
     })
 
@@ -53,7 +54,8 @@ export class MyAccountChangeEmailComponent extends FormReactive implements OnIni
         next: ([ config ]) => {
           this.form.reset()
 
-          if (config.signup.requiresEmailVerification) {
+          // Administrators bypass email verification
+          if (config.signup.requiresEmailVerification && this.user.role.id !== UserRole.ADMINISTRATOR) {
             this.success = $localize`Please check your emails to verify your new email.`
           } else {
             this.success = $localize`Email updated.`

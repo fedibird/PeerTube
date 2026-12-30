@@ -1,1 +1,2 @@
-export * from './feed-format.enum.js'
+export * from './feed.model.js'
+export * from './podcast-chapters.model.js'

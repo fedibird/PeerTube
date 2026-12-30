@@ -4,7 +4,6 @@ import {
   RunnerJobStudioTranscodingPayload,
   RunnerJobUpdatePayload,
   RunnerJobVideoStudioTranscodingPrivatePayload,
-  VideoState,
   VideoStudioTaskPayload,
   VideoStudioTranscodingSuccess,
   isVideoStudioTaskIntro,
@@ -12,19 +11,23 @@ import {
   isVideoStudioTaskWatermark
 } from '@peertube/peertube-models'
 import { buildUUID } from '@peertube/peertube-node-utils'
-import { logger } from '@server/helpers/logger.js'
-import { sequelizeTypescript } from '@server/initializers/database.js'
-import { onVideoStudioEnded, safeCleanupStudioTMPFiles } from '@server/lib/video-studio.js'
+import { createLogger } from '@server/helpers/logger.js'
+import { onVideoStudioEnded, onVideoStudioFailed, safeCleanupStudioTMPFiles } from '@server/lib/video-studio.js'
 import { MVideoWithFile } from '@server/types/models/index.js'
 import { MRunnerJob } from '@server/types/models/runners/index.js'
 import { basename } from 'path'
 import { generateRunnerEditionTranscodingVideoInputFileUrl, generateRunnerTranscodingInputFileUrl } from '../runner-urls.js'
 import { AbstractJobHandler } from './abstract-job-handler.js'
+import { commitPendingCompletion, RunnerJobCompletionAbortedError } from './shared/pending-completions.js'
 import { loadRunnerVideo } from './shared/utils.js'
+
+const logger = createLogger('studio', 'transcoding')
 
 type CreateOptions = {
   video: MVideoWithFile
   tasks: VideoStudioTaskPayload[]
+  taskFilesStaged: boolean
+  isDuplicate: boolean
   priority: number
 }
 
@@ -33,68 +36,76 @@ export class VideoStudioTranscodingJobHandler
   extends AbstractJobHandler<CreateOptions, RunnerJobUpdatePayload, VideoStudioTranscodingSuccess>
 {
   async create (options: CreateOptions) {
-    const { video, priority, tasks } = options
+    const { video, priority, tasks, taskFilesStaged, isDuplicate } = options
 
     const jobUUID = buildUUID()
     const { separatedAudioFile } = video.getMaxQualityAudioAndVideoFiles()
 
-    const payload: RunnerJobStudioTranscodingPayload = {
-      input: {
-        videoFileUrl: generateRunnerTranscodingInputFileUrl({ jobUUID, videoUUID: video.uuid, type: 'video' }),
+    return logger.withContext([ jobUUID, video.uuid ], async () => {
+      const payload: RunnerJobStudioTranscodingPayload = {
+        input: {
+          videoFileUrl: generateRunnerTranscodingInputFileUrl({ jobUUID, videoUUID: video.uuid, type: 'video' }),
 
-        separatedAudioFileUrl: separatedAudioFile
-          ? [ generateRunnerTranscodingInputFileUrl({ jobUUID, videoUUID: video.uuid, type: 'audio' }) ]
-          : []
-      },
-      output: {},
-      tasks: tasks.map(t => {
-        if (isVideoStudioTaskIntro(t) || isVideoStudioTaskOutro(t)) {
-          return {
-            ...t,
+          separatedAudioFileUrl: separatedAudioFile
+            ? [ generateRunnerTranscodingInputFileUrl({ jobUUID, videoUUID: video.uuid, type: 'audio' }) ]
+            : []
+        },
+        output: {},
+        tasks: tasks.map(t => {
+          if (isVideoStudioTaskIntro(t) || isVideoStudioTaskOutro(t)) {
+            return {
+              ...t,
 
-            options: {
-              ...t.options,
+              options: {
+                ...t.options,
 
-              file: generateRunnerEditionTranscodingVideoInputFileUrl(jobUUID, video.uuid, basename(t.options.file))
+                file: generateRunnerEditionTranscodingVideoInputFileUrl(jobUUID, video.uuid, basename(t.options.file))
+              }
             }
           }
-        }
 
-        if (isVideoStudioTaskWatermark(t)) {
-          return {
-            ...t,
+          if (isVideoStudioTaskWatermark(t)) {
+            return {
+              ...t,
 
-            options: {
-              ...t.options,
+              options: {
+                ...t.options,
 
-              file: generateRunnerEditionTranscodingVideoInputFileUrl(jobUUID, video.uuid, basename(t.options.file))
+                file: generateRunnerEditionTranscodingVideoInputFileUrl(jobUUID, video.uuid, basename(t.options.file))
+              }
             }
           }
-        }
 
-        return t
+          return t
+        })
+      }
+
+      const privatePayload: RunnerJobVideoStudioTranscodingPrivatePayload = {
+        videoUUID: video.uuid,
+        originalTasks: tasks,
+        taskFilesStaged,
+        isDuplicate
+      }
+
+      const job = await this.createRunnerJob({
+        type: 'video-studio-transcoding',
+        jobUUID,
+        payload,
+        privatePayload,
+        priority
       })
-    }
 
-    const privatePayload: RunnerJobVideoStudioTranscodingPrivatePayload = {
-      videoUUID: video.uuid,
-      originalTasks: tasks
-    }
-
-    const job = await this.createRunnerJob({
-      type: 'video-studio-transcoding',
-      jobUUID,
-      payload,
-      privatePayload,
-      priority
+      return job
     })
-
-    return job
   }
 
   // ---------------------------------------------------------------------------
 
   protected isAbortSupported () {
+    return true
+  }
+
+  protected isCompletionAbortable () {
     return true
   }
 
@@ -117,22 +128,37 @@ export class VideoStudioTranscodingJobHandler
     const { runnerJob, resultPayload } = options
     const privatePayload = runnerJob.privatePayload as RunnerJobVideoStudioTranscodingPrivatePayload
 
-    const video = await loadRunnerVideo(runnerJob, this.lTags)
+    const taskFiles = { tasks: privatePayload.originalTasks, taskFilesStaged: privatePayload.taskFilesStaged }
+
+    const video = await loadRunnerVideo(runnerJob)
     if (!video) {
-      await safeCleanupStudioTMPFiles(privatePayload.originalTasks)
+      await safeCleanupStudioTMPFiles(taskFiles)
       return
     }
 
-    const videoFilePath = resultPayload.videoFile as string
+    await logger.withContext([ video.uuid ], async () => {
+      const videoFilePath = resultPayload.videoFile as string
 
-    await onVideoStudioEnded({ video, editionResultPath: videoFilePath, tasks: privatePayload.originalTasks })
+      try {
+        await onVideoStudioEnded({
+          video,
+          editionResultPath: videoFilePath,
+          taskFiles,
 
-    logger.info(
-      'Runner video edition transcoding job %s for %s ended.',
-      runnerJob.uuid,
-      video.uuid,
-      this.lTags(video.uuid, runnerJob.uuid)
-    )
+          // A shutdown can give the job back to the runners until then
+          beforeIrreversibleChanges: () => commitPendingCompletion(runnerJob.uuid)
+        })
+      } catch (err) {
+        if (!(err instanceof RunnerJobCompletionAbortedError)) {
+          await onVideoStudioFailed({ videoUUID: video.uuid, isDuplicate: privatePayload.isDuplicate === true })
+          await safeCleanupStudioTMPFiles(taskFiles)
+        }
+
+        throw err
+      }
+
+      logger.info('Runner video edition transcoding job %s for %s ended.', runnerJob.uuid, video.uuid)
+    })
   }
 
   protected specificError (options: {
@@ -158,13 +184,12 @@ export class VideoStudioTranscodingJobHandler
     const { runnerJob } = options
 
     const payload = runnerJob.privatePayload as RunnerJobVideoStudioTranscodingPrivatePayload
-    await safeCleanupStudioTMPFiles(payload.originalTasks)
 
-    await sequelizeTypescript.transaction(async transaction => {
-      const video = await loadRunnerVideo(options.runnerJob, this.lTags, transaction)
-      if (!video || video.state === VideoState.PUBLISHED) return
+    await onVideoStudioFailed({ videoUUID: payload.videoUUID, isDuplicate: payload.isDuplicate === true })
 
-      await video.setNewState(VideoState.PUBLISHED, false, transaction)
+    // The video may have been deleted
+    await logger.withContext([ payload.videoUUID ], () => {
+      return safeCleanupStudioTMPFiles({ tasks: payload.originalTasks, taskFilesStaged: payload.taskFilesStaged })
     })
   }
 }

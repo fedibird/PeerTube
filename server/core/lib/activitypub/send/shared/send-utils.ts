@@ -5,7 +5,7 @@ import { VideoShareModel } from '@server/models/video/video-share.js'
 import { VideoModel } from '@server/models/video/video.js'
 import { Transaction } from 'sequelize'
 import { afterCommitIfTransaction } from '../../../../helpers/database-utils.js'
-import { logger } from '../../../../helpers/logger.js'
+import { createLogger } from '../../../../helpers/logger.js'
 import { ActorFollowModel } from '../../../../models/actor/actor-follow.js'
 import { ActorModel } from '../../../../models/actor/actor.js'
 import {
@@ -19,6 +19,8 @@ import {
 } from '../../../../types/models/index.js'
 import { JobQueue } from '../../../job-queue/index.js'
 import { getDirectAudience, getVideoAudience } from '../../audience.js'
+
+const logger = createLogger()
 
 async function sendVideoRelatedActivity (activityBuilder: (audience: ActivityAudience) => Activity, options: {
   byActor: MActorLight
@@ -181,7 +183,7 @@ async function broadcastToActors (options: {
   })
 }
 
-function broadcastTo (options: {
+async function broadcastTo (options: {
   uris: string[]
   data: any
   byActor: MActorId
@@ -196,11 +198,13 @@ function broadcastTo (options: {
   const unicastUris: string[] = []
 
   // Bad URIs could be slow to respond, prefer to process them in a dedicated queue
-  for (const uri of uris) {
-    if (ActorFollowHealthCache.Instance.isLastBadInbox(uri)) {
-      unicastUris.push(uri)
+  const lastBadInboxes = await ActorFollowHealthCache.Instance.areLastBadInboxes(uris)
+
+  for (let i = 0; i < uris.length; i++) {
+    if (lastBadInboxes[i]) {
+      unicastUris.push(uris[i])
     } else {
-      broadcastUris.push(uri)
+      broadcastUris.push(uris[i])
     }
   }
 

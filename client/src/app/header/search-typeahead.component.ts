@@ -1,5 +1,5 @@
 import { ListKeyManager } from '@angular/cdk/a11y'
-import { AfterViewChecked, Component, Injector, OnDestroy, OnInit, inject, viewChildren } from '@angular/core'
+import { AfterViewChecked, Component, Injector, OnDestroy, OnInit, inject, viewChildren, ChangeDetectionStrategy } from '@angular/core'
 import { FormsModule } from '@angular/forms'
 import { ActivatedRoute, Params, Router } from '@angular/router'
 import { AuthService, ServerService } from '@app/core'
@@ -17,6 +17,7 @@ const debugLogger = debug('peertube:search')
   selector: 'my-search-typeahead',
   templateUrl: './search-typeahead.component.html',
   styleUrls: [ './search-typeahead.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [ FormsModule, GlobalIconComponent, SuggestionComponent ]
 })
 export class SearchTypeaheadComponent implements OnInit, AfterViewChecked, OnDestroy {
@@ -200,20 +201,25 @@ export class SearchTypeaheadComponent implements OnInit, AfterViewChecked, OnDes
 
     Object.assign(queryParams, { search: this.search, searchTarget })
 
-    const o = this.authService.isLoggedIn()
-      ? this.loadUserLanguagesIfNeeded(queryParams)
+    // On the search page, keep the filters of the user (a missing filter means "all")
+    const o = this.authService.isLoggedIn() && !this.isOnSearch()
+      ? this.loadUserVideoFilters(queryParams)
       : of(true)
 
     o.subscribe(() => this.router.navigate([ '/search' ], { queryParams }))
   }
 
-  private loadUserLanguagesIfNeeded (queryParams: any) {
-    if (queryParams?.languageOneOf) return of(queryParams)
-
+  private loadUserVideoFilters (queryParams: Params) {
     return this.authService.userInformationLoaded
       .pipe(
         first(),
-        tap(() => Object.assign(queryParams, { languageOneOf: this.authService.getUser().videoLanguages }))
+        tap(() => {
+          const user = this.authService.getUser()
+
+          queryParams.languageOneOf = user.videoLanguages
+          queryParams.categoryOneOf = user.videoCategories
+          if (user.videoLive !== 'both') queryParams.isLive = user.videoLive
+        })
       )
   }
 

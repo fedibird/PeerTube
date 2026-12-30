@@ -1,6 +1,8 @@
-import { logger } from '@server/helpers/logger.js'
+import { createLogger } from '@server/helpers/logger.js'
 import { FFmpegCommandWrapper, getDefaultAvailableEncoders } from '@peertube/peertube-ffmpeg'
 import { AvailableEncoders, EncoderOptionsBuilder } from '@peertube/peertube-models'
+
+const logger = createLogger()
 
 // ---------------------------------------------------------------------------
 // Profile manager to get and change default profiles
@@ -40,6 +42,14 @@ class VideoTranscodingProfilesManager {
         }
       }
     }
+  }
+
+  isDefaultVODVideoBuilderUsed (profile: string) {
+    if (this.getEncodersByPriority('vod', 'video')[0] !== 'libx264') return false
+
+    const builders = this.availableEncoders.vod['libx264']
+
+    return (builders[profile] || builders.default) === getDefaultAvailableEncoders().vod.libx264.default
   }
 
   getAvailableProfiles (type: 'vod' | 'live') {

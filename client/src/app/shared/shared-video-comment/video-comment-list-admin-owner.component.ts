@@ -1,7 +1,8 @@
-import { Component, OnDestroy, OnInit, inject, input, viewChild } from '@angular/core'
+import { ChangeDetectionStrategy, Component, OnDestroy, OnInit, inject, input, viewChild } from '@angular/core'
+import { DomSanitizer } from '@angular/platform-browser'
 import { RouterLink } from '@angular/router'
 import { AuthService, ConfirmService, HooksService, MarkdownService, Notifier, PluginService } from '@app/core'
-import { formatICU } from '@app/helpers'
+import { formatICU, getDisplayHandle } from '@app/helpers'
 import { BulkService } from '@app/shared/shared-moderation/bulk.service'
 import { VideoCommentForAdminOrUser } from '@app/shared/shared-video-comment/video-comment.model'
 import { VideoCommentService } from '@app/shared/shared-video-comment/video-comment.service'
@@ -18,6 +19,7 @@ import { NumberFormatterPipe } from '../shared-main/common/number-formatter.pipe
 import { AccountBlockBadgesComponent } from '../shared-moderation/account-block-badges.component'
 import { BlocklistService } from '../shared-moderation/blocklist.service'
 import { DataLoaderOptionsBase, TableColumnInfo, TableComponent } from '../shared-tables/table.component'
+import { DisplayHandlePipe } from '@app/shared/shared-main/common/display-handle.pipe'
 
 type DataLoaderParameter = Parameters<VideoCommentListAdminOwnerComponent['_dataLoader']>[0]
 
@@ -32,6 +34,7 @@ type ColumnName =
   selector: 'my-video-comment-list-admin-owner',
   templateUrl: './video-comment-list-admin-owner.component.html',
   styleUrls: [ '../shared-moderation/moderation.scss', './video-comment-list-admin-owner.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     ActionDropdownComponent,
     ActorAvatarComponent,
@@ -41,7 +44,8 @@ type ColumnName =
     NumberFormatterPipe,
     GlobalIconComponent,
     CollaboratorStateComponent,
-    AccountBlockBadgesComponent
+    AccountBlockBadgesComponent,
+    DisplayHandlePipe
   ]
 })
 export class VideoCommentListAdminOwnerComponent implements OnInit, OnDestroy {
@@ -50,6 +54,7 @@ export class VideoCommentListAdminOwnerComponent implements OnInit, OnDestroy {
   private confirmService = inject(ConfirmService)
   private videoCommentService = inject(VideoCommentService)
   private markdownRenderer = inject(MarkdownService)
+  private domSanitizer = inject(DomSanitizer)
   private bulkService = inject(BulkService)
   private hooks = inject(HooksService)
   private pluginService = inject(PluginService)
@@ -301,19 +306,21 @@ export class VideoCommentListAdminOwnerComponent implements OnInit, OnDestroy {
     ]
   }
 
-  toHtml (text: string) {
-    return this.markdownRenderer.textMarkdownToHTML({ markdown: text, withHtml: true, withEmoji: true })
+  async toHtml (text: string) {
+    // Already sanitized by MarkdownService
+    const html = await this.markdownRenderer.textMarkdownToHTML({ markdown: text, withHtml: true, withEmoji: true })
+    return this.domSanitizer.bypassSecurityTrustHtml(html)
   }
 
   private _dataLoader (
     options:
       & DataLoaderOptionsBase
-      & Parameters<VideoCommentService['listAdminVideoComments']>[0]
-      & Parameters<VideoCommentService['listVideoCommentsOfMyVideos']>[0]
+      & Parameters<VideoCommentService['listAdminComments']>[0]
+      & Parameters<VideoCommentService['listCommentsOfMyVideos']>[0]
   ) {
     const method = this.mode() === 'admin'
-      ? this.videoCommentService.listAdminVideoComments.bind(this.videoCommentService)
-      : this.videoCommentService.listVideoCommentsOfMyVideos.bind(this.videoCommentService)
+      ? this.videoCommentService.listAdminComments.bind(this.videoCommentService)
+      : this.videoCommentService.listCommentsOfMyVideos.bind(this.videoCommentService)
 
     return method(options)
       .pipe(
@@ -402,7 +409,8 @@ export class VideoCommentListAdminOwnerComponent implements OnInit, OnDestroy {
   }
 
   private async removeCommentsOfAccount (comment: VideoCommentForAdminOrUser) {
-    const message = $localize`Do you really want to delete all comments of ${comment.by}? Comments are deleted after a few minutes.`
+    const handle = getDisplayHandle(comment.by)
+    const message = $localize`Do you really want to delete all comments of ${handle}? Comments are deleted after a few minutes.`
     const res = await this.confirmService.confirm(message, $localize`Delete`)
     if (res === false) return
 

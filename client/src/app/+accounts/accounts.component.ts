@@ -1,5 +1,5 @@
 import { CommonModule } from '@angular/common'
-import { Component, OnDestroy, OnInit, inject, viewChild } from '@angular/core'
+import { Component, OnDestroy, OnInit, inject, viewChild, ChangeDetectionStrategy } from '@angular/core'
 import { ActivatedRoute, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router'
 import {
   AuthService,
@@ -31,10 +31,12 @@ import { SimpleSearchInputComponent } from '../shared/shared-main/search/simple-
 import { AccountBlockBadgesComponent } from '../shared/shared-moderation/account-block-badges.component'
 import { UserModerationDropdownComponent } from '../shared/shared-moderation/user-moderation-dropdown.component'
 import { SubscribeButtonComponent } from '../shared/shared-user-subscription/subscribe-button.component'
+import { DisplayHandlePipe } from '@app/shared/shared-main/common/display-handle.pipe'
 
 @Component({
   templateUrl: './accounts.component.html',
   styleUrls: [ './accounts.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     CommonModule,
     ActorAvatarComponent,
@@ -49,7 +51,8 @@ import { SubscribeButtonComponent } from '../shared/shared-user-subscription/sub
     SimpleSearchInputComponent,
     RouterOutlet,
     AccountReportComponent,
-    HorizontalMenuComponent
+    HorizontalMenuComponent,
+    DisplayHandlePipe
   ]
 })
 export class AccountsComponent implements OnInit, OnDestroy {

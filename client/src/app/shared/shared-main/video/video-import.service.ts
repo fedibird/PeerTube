@@ -1,13 +1,14 @@
 import { HttpClient, HttpParams } from '@angular/common/http'
-import { Injectable, inject } from '@angular/core'
+import { inject, Injectable } from '@angular/core'
 import { RestExtractor, RestPagination, RestService, ServerService, UserService } from '@app/core'
 import { objectToFormData } from '@app/helpers'
 import { peertubeTranslate } from '@peertube/peertube-core-utils'
-import { ResultList, VideoImport, VideoImportCreate } from '@peertube/peertube-models'
+import { ResultList, Video, VideoImport, VideoImportCreate, VideoImportStateType } from '@peertube/peertube-models'
 import { SortMeta } from 'primeng/api'
-import { Observable } from 'rxjs'
-import { catchError, map, switchMap } from 'rxjs/operators'
+import { from, Observable } from 'rxjs'
+import { catchError, concatMap, map, switchMap, toArray } from 'rxjs/operators'
 import { environment } from '../../../../environments/environment'
+import { VideoService } from './video.service'
 
 @Injectable()
 export class VideoImportService {
@@ -35,6 +36,7 @@ export class VideoImportService {
     videoChannelSyncId?: number
     targetUrl?: string
     search?: string
+    stateOneOf?: VideoImportStateType[]
   }): Observable<ResultList<VideoImport>> {
     const { pagination, sort, ...otherOptions } = options
 
@@ -63,6 +65,15 @@ export class VideoImportService {
   retryVideoImport (videoImport: VideoImport) {
     return this.authHttp.post(VideoImportService.BASE_VIDEO_IMPORT_URL + videoImport.id + '/retry', {})
       .pipe(catchError(err => this.restExtractor.handleError(err)))
+  }
+
+  retryVideoImportByVideos (videos: Pick<Video, 'uuid'>[]) {
+    return from(videos)
+      .pipe(
+        concatMap(video => this.authHttp.post(VideoService.BASE_VIDEO_URL + '/' + video.uuid + '/import/retry', {})),
+        toArray(),
+        catchError(err => this.restExtractor.handleError(err))
+      )
   }
 
   private extractVideoImports (result: ResultList<VideoImport>): Observable<ResultList<VideoImport>> {

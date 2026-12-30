@@ -1,7 +1,7 @@
 import { FileStorage } from '@peertube/peertube-models'
 import { buildUUID } from '@peertube/peertube-node-utils'
 import { Awaitable } from '@peertube/peertube-typescript-utils'
-import { logger, loggerTagsFactory } from '@server/helpers/logger.js'
+import { createLogger } from '@server/helpers/logger.js'
 import { extractVideo } from '@server/helpers/video.js'
 import { CONFIG } from '@server/initializers/config.js'
 import { DIRECTORIES } from '@server/initializers/constants.js'
@@ -14,24 +14,21 @@ import {
   MVideoPrivacy,
   MVideoWithFile
 } from '@server/types/models/index.js'
-import { Mutex } from 'async-mutex'
 import { remove } from 'fs-extra/esm'
 import { extname, join } from 'path'
+import { acquireDistributedLock } from './distributed-lock.js'
 import { makeHLSFileAvailable, makeWebVideoFileAvailable } from './object-storage/index.js'
 import { getHLSDirectory, getHLSResolutionPlaylistFilename } from './paths.js'
 import { isVideoInPrivateDirectory } from './video-privacy.js'
+
+const logger = createLogger('video-path-manager')
 
 type MakeAvailableCB<T> = (path: string) => Awaitable<T>
 type MakeAvailableMultipleCB<T> = (paths: string[]) => Awaitable<T>
 type MakeAvailableCreateMethod = { method: () => Awaitable<string>, clean: boolean }
 
-const lTags = loggerTagsFactory('video-path-manager')
-
 class VideoPathManager {
   private static instance: VideoPathManager
-
-  // Key is a video UUID
-  private readonly videoFileMutexStore = new Map<string, Mutex>()
 
   private constructor () {}
 
@@ -167,25 +164,16 @@ class VideoPathManager {
 
   // ---------------------------------------------------------------------------
 
-  async lockFiles (videoUUID: string) {
-    if (!this.videoFileMutexStore.has(videoUUID)) {
-      this.videoFileMutexStore.set(videoUUID, new Mutex())
+  // Secondary processes may also manage video files: lock them for all the processes of the platform
+  async lockFiles (videoUUID: string): Promise<() => void> {
+    const release = await acquireDistributedLock('video-files-' + videoUUID)
+
+    logger.debug('Locked files of %s.', videoUUID)
+
+    return () => {
+      release()
+        .catch(err => logger.error('Cannot release the files lock of %s.', videoUUID, { err }))
     }
-
-    const mutex = this.videoFileMutexStore.get(videoUUID)
-    const releaser = await mutex.acquire()
-
-    logger.debug('Locked files of %s.', videoUUID, lTags(videoUUID))
-
-    return releaser
-  }
-
-  unlockFiles (videoUUID: string) {
-    const mutex = this.videoFileMutexStore.get(videoUUID)
-
-    mutex.release()
-
-    logger.debug('Released lockfiles of %s.', videoUUID, lTags(videoUUID))
   }
 
   private async makeAvailableFactory<T> (options: {

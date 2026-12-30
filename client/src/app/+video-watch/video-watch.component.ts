@@ -1,5 +1,17 @@
 import { CommonModule, PlatformLocation } from '@angular/common'
-import { Component, ElementRef, inject, LOCALE_ID, NgZone, OnDestroy, OnInit, viewChild } from '@angular/core'
+import {
+  afterNextRender,
+  ChangeDetectionStrategy,
+  Component,
+  ElementRef,
+  inject,
+  Injector,
+  LOCALE_ID,
+  NgZone,
+  OnDestroy,
+  OnInit,
+  viewChild
+} from '@angular/core'
 import { ActivatedRoute, Params, Router, RouterLink } from '@angular/router'
 import {
   AuthService,
@@ -9,6 +21,7 @@ import {
   HotkeysService,
   MetaService,
   Notifier,
+  PeerTubeRouterService,
   PeerTubeSocket,
   PluginService,
   RestExtractor,
@@ -68,15 +81,17 @@ import { DateToggleComponent } from '../shared/shared-main/date/date-toggle.comp
 import { PluginPlaceholderComponent } from '../shared/shared-main/plugins/plugin-placeholder.component'
 import { VideoViewsCounterComponent } from '../shared/shared-video/video-views-counter.component'
 import { PlayerStylesComponent } from './player-styles.component'
-import { ActionButtonsComponent } from './shared/action-buttons/action-buttons.component'
+import { ActionButtonsComponent, VideoWatchModalName } from './shared/action-buttons/action-buttons.component'
 import { VideoCommentsComponent } from './shared/comment/video-comments.component'
 import { PrivacyConcernsComponent } from './shared/information/privacy-concerns.component'
 import { VideoAlertComponent } from './shared/information/video-alert.component'
+import { VideoAIUsageBadgeComponent } from '@app/shared/shared-main/video/video-ai-usage-badge.component'
 import { VideoAttributesComponent } from './shared/metadata/video-attributes.component'
 import { VideoDescriptionComponent } from './shared/metadata/video-description.component'
 import { VideoTranscriptionComponent } from './shared/player-widgets/video-transcription.component'
 import { VideoWatchPlaylistComponent } from './shared/player-widgets/video-watch-playlist.component'
 import { RecommendedVideosComponent } from './shared/recommendations/recommended-videos.component'
+import { DisplayHandlePipe } from '@app/shared/shared-main/common/display-handle.pipe'
 
 const debugLogger = debug('peertube:watch:VideoWatchComponent')
 
@@ -104,6 +119,7 @@ type URLOptions = {
   selector: 'my-video-watch',
   templateUrl: './video-watch.component.html',
   styleUrls: [ './video-watch.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     CommonModule,
     VideoWatchPlaylistComponent,
@@ -122,7 +138,9 @@ type URLOptions = {
     PrivacyConcernsComponent,
     PlayerStylesComponent,
     VideoWatchPlaylistComponent,
-    VideoTranscriptionComponent
+    VideoTranscriptionComponent,
+    DisplayHandlePipe,
+    VideoAIUsageBadgeComponent
   ]
 })
 export class VideoWatchComponent implements OnInit, OnDestroy {
@@ -150,10 +168,13 @@ export class VideoWatchComponent implements OnInit, OnDestroy {
   private location = inject(PlatformLocation)
   private metaService = inject(MetaService)
   private localeId = inject(LOCALE_ID)
+  private peertubeRouter = inject(PeerTubeRouterService)
+  private injector = inject(Injector)
 
   readonly videoWatchPlaylist = viewChild<VideoWatchPlaylistComponent>('videoWatchPlaylist')
   readonly subscribeButton = viewChild<SubscribeButtonComponent>('subscribeButton')
   readonly playerElement = viewChild<ElementRef<HTMLVideoElement>>('playerElement')
+  readonly actionButtons = viewChild<ActionButtonsComponent>('actionButtons')
 
   peertubePlayer: PeerTubePlayer
   theaterEnabled = false
@@ -173,6 +194,11 @@ export class VideoWatchComponent implements OnInit, OnDestroy {
   noPlaylistVideoFound = false
 
   transcriptionWidgetOpened = false
+
+  private initialModalQueryParamHandled = false
+  private initialTranscriptionQueryParamHandled = false
+
+  private lastHandledStartQueryParam: string
 
   private nextRecommendedVideoId = ''
   private nextRecommendedVideoTitle = ''
@@ -289,6 +315,87 @@ export class VideoWatchComponent implements OnInit, OnDestroy {
 
   // ---------------------------------------------------------------------------
 
+  openTranscriptionWidget () {
+    this.transcriptionWidgetOpened = true
+
+    this.updateTranscriptionQueryParam(true)
+  }
+
+  closeTranscriptionWidget () {
+    this.transcriptionWidgetOpened = false
+
+    this.updateTranscriptionQueryParam(false)
+  }
+
+  private updateTranscriptionQueryParam (opened: boolean) {
+    this.silentNavigate({ transcription: opened ? true : null })
+  }
+
+  private restoreTranscriptionWidgetIfNeeded () {
+    if (!this.initialTranscriptionQueryParamHandled) {
+      this.initialTranscriptionQueryParamHandled = true
+
+      const requestedFromQueryParam = toBoolean(this.route.snapshot.queryParams.transcription) === true
+
+      if (requestedFromQueryParam && this.videoCaptions.length !== 0) {
+        this.transcriptionWidgetOpened = true
+      } else if (requestedFromQueryParam) {
+        // Captions are gone (or were never there): drop the stale query param instead of opening an empty widget
+        this.updateTranscriptionQueryParam(false)
+      }
+    }
+
+    if (this.transcriptionWidgetOpened && this.videoCaptions.length === 0) {
+      this.closeTranscriptionWidget()
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+
+  onActionButtonsModalOpened (modal: VideoWatchModalName) {
+    if (modal === 'download' || modal === 'share') {
+      this.silentNavigate({ openModal: modal })
+    }
+  }
+
+  onActionButtonsModalClosed (modal: VideoWatchModalName) {
+    if (modal === 'download' || modal === 'share') {
+      this.silentNavigate({ openModal: null })
+    }
+  }
+
+  private restoreModalFromQueryParamIfNeeded () {
+    if (this.initialModalQueryParamHandled) return
+
+    this.initialModalQueryParamHandled = true
+
+    afterNextRender(() => this.openModalFromQueryParamIfNeeded(), { injector: this.injector })
+  }
+
+  private openModalFromQueryParamIfNeeded () {
+    const openModal = this.route.snapshot.queryParams.openModal
+    if (openModal !== 'download' && openModal !== 'share') return
+
+    const actionButtons = this.actionButtons()
+    if (!actionButtons) return
+
+    if (openModal === 'download' && actionButtons.isVideoDownloadable()) {
+      actionButtons.showDownloadModal()
+      return
+    }
+
+    if (openModal === 'share') {
+      actionButtons.showShareModal()
+      return
+    }
+  }
+
+  private silentNavigate (queryParams: Params) {
+    this.peertubeRouter.silentNavigate([], { ...this.route.snapshot.queryParams, ...queryParams }, this.route)
+  }
+
+  // ---------------------------------------------------------------------------
+
   handleTimestampClicked (timestamp: number) {
     if (!this.peertubePlayer || this.video.isLive) return
 
@@ -357,7 +464,9 @@ export class VideoWatchComponent implements OnInit, OnDestroy {
       this.videoWatchPlaylist().updatePlaylistIndex(this.playlistPosition)
 
       const start = queryParams['start']
-      if (this.peertubePlayer?.getPlayer() && start) {
+      if (this.peertubePlayer?.getPlayer() && start && start !== this.lastHandledStartQueryParam) {
+        this.lastHandledStartQueryParam = start
+
         this.peertubePlayer.setCurrentTime(parseInt(start, 10))
       }
     })
@@ -439,8 +548,10 @@ export class VideoWatchComponent implements OnInit, OnDestroy {
       },
       error: async err => {
         if (err.body.code === ServerErrorCode.VIDEO_REQUIRES_PASSWORD || err.body.code === ServerErrorCode.INCORRECT_VIDEO_PASSWORD) {
-          const { confirmed, password } = await this.handleVideoPasswordError(err)
+          const { confirmed, reason, password } = await this.handleVideoPasswordError(err)
 
+          // The user already left the page using the browser history
+          if (reason === 'pop-state') return
           if (confirmed === false) return this.location.back()
 
           this.loadVideo({ ...options, videoPassword: password })
@@ -537,6 +648,30 @@ export class VideoWatchComponent implements OnInit, OnDestroy {
     })
   }
 
+  private async confirmNSFWDisplay (video: VideoDetails, loggedInOrAnonymousUser: User): Promise<'display' | 'cancel' | 'pop-state'> {
+    if (!video.isNSFWHiddenForUser(loggedInOrAnonymousUser, this.serverConfig)) return 'display'
+
+    const reason = await this.confirmService.confirmWithReason(
+      $localize`This video contains sensitive content. Are you sure you want to display the video page?`,
+      $localize`Sensitive video`,
+      {
+        confirmButtonText: $localize`Display the page`,
+        cancelButtonText: $localize`Quit that page`,
+        moreInfo: video.nsfwSummary
+          ? {
+            title: $localize`Learn more`,
+            content: video.nsfwSummary
+          }
+          : undefined
+      }
+    )
+
+    if (reason === 'confirm-button') return 'display'
+    if (reason === 'pop-state') return 'pop-state'
+
+    return 'cancel'
+  }
+
   private async onVideoFetched (options: {
     video: VideoDetails
     live: LiveVideo
@@ -578,27 +713,14 @@ export class VideoWatchComponent implements OnInit, OnDestroy {
     this.remoteServerDown = false
     this.currentTime = undefined
 
-    if (this.transcriptionWidgetOpened && this.videoCaptions.length === 0) {
-      this.transcriptionWidgetOpened = false
-    }
+    this.restoreTranscriptionWidgetIfNeeded()
 
-    if (this.video.isNSFWHiddenForUser(loggedInOrAnonymousUser, this.serverConfig)) {
-      const res = await this.confirmService.confirm(
-        $localize`This video contains sensitive content. Are you sure you want to display the video page?`,
-        $localize`Sensitive video`,
-        {
-          confirmButtonText: $localize`Display the page`,
-          cancelButtonText: $localize`Quit that page`,
-          moreInfo: video.nsfwSummary
-            ? {
-              title: $localize`Learn more`,
-              content: video.nsfwSummary
-            }
-            : undefined
-        }
-      )
-      if (res === false) return this.location.back()
-    }
+    const nsfwResult = await this.confirmNSFWDisplay(video, loggedInOrAnonymousUser)
+    // The user already left the page using the browser history
+    if (nsfwResult === 'pop-state') return
+    if (nsfwResult === 'cancel') return this.location.back()
+
+    this.restoreModalFromQueryParamIfNeeded()
 
     this.buildHotkeysHelp(video)
     this.setMetaTags(video)
@@ -741,6 +863,8 @@ export class VideoWatchComponent implements OnInit, OnDestroy {
       inactivityTimeout: 2500,
 
       theaterButton: true,
+
+      mainContent: true,
 
       controls: urlOptions.controls,
       controlBar: urlOptions.controlBar,
@@ -918,6 +1042,8 @@ export class VideoWatchComponent implements OnInit, OnDestroy {
         }
         : undefined,
 
+      commercialContent: video.commercialContent.id,
+
       videoCaptions: playerCaptions,
       videoChapters,
       storyboard,
@@ -1074,9 +1200,8 @@ export class VideoWatchComponent implements OnInit, OnDestroy {
   }
 
   private setMetaTags (video: Video) {
+    // Don't update the description: crawlers load this page directly and must keep the plain text one set by the server
     this.metaService.setTitle(video.name)
-
-    this.metaService.setDescription(video.description)
 
     if (this.playlist?.isLocal) {
       this.metaService.setRSSFeeds(
@@ -1085,7 +1210,9 @@ export class VideoWatchComponent implements OnInit, OnDestroy {
           playlist: this.playlist,
           titles: {
             instanceVideosFeed: $localize`${this.serverConfig.instance.name} - Videos feed`,
-            playlistPodcastFeed: $localize`${this.playlist.displayName} - Podcast feed`
+            playlistPodcastFeed: $localize`${this.playlist.displayName} - Podcast feed`,
+            playlistPodcastAudioFeed: $localize`${this.playlist.displayName} - Apple Podcast audio feed`,
+            playlistPodcastVideoFeed: $localize`${this.playlist.displayName} - Apple Podcast video feed`
           }
         })
       )

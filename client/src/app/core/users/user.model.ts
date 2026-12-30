@@ -2,6 +2,7 @@ import { Account } from '@app/shared/shared-main/account/account.model'
 import { hasUserRight, objectKeysTyped } from '@peertube/peertube-core-utils'
 import {
   ActorImage,
+  BooleanBothQuery,
   HTMLServerConfig,
   NSFWPolicyType,
   UserAdminFlag,
@@ -10,7 +11,8 @@ import {
   UserRightType,
   UserRole,
   UserRoleType,
-  User as UserServerModel
+  User as UserServerModel,
+  VideoAIUsageType
 } from '@peertube/peertube-models'
 
 export class User implements UserServerModel {
@@ -20,13 +22,14 @@ export class User implements UserServerModel {
   pendingEmail: string | null
 
   emailVerified: boolean
-  emailPublic: boolean
 
   nsfwPolicy: NSFWPolicyType
   nsfwFlagsDisplayed: number
   nsfwFlagsHidden: number
   nsfwFlagsWarned: number
   nsfwFlagsBlurred: number
+
+  aiUsagesHidden: VideoAIUsageType[]
 
   adminFlags?: UserAdminFlagType
 
@@ -38,6 +41,8 @@ export class User implements UserServerModel {
 
   videosHistoryEnabled: boolean
   videoLanguages: string[]
+  videoCategories: number[]
+  videoLive: BooleanBothQuery
 
   role: {
     id: UserRoleType

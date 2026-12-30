@@ -1,12 +1,12 @@
 import { NgClass, NgTemplateOutlet } from '@angular/common'
-import { Component, ElementRef, inject, input, viewChild } from '@angular/core'
+import { ChangeDetectionStrategy, Component, ElementRef, inject, input, output, viewChild } from '@angular/core'
 import { FormsModule } from '@angular/forms'
 import { AuthService, HooksService } from '@app/core'
 import { GlobalIconComponent } from '@app/shared/shared-icons/global-icon.component'
 import { NgbModal, NgbModalRef } from '@ng-bootstrap/ng-bootstrap'
 import { VideoCaption, VideoSource } from '@peertube/peertube-models'
 import { logger } from '@root-helpers/logger'
-import { videoRequiresFileToken } from '@root-helpers/video'
+import { videoDownloadRequiresFileToken } from '@root-helpers/video'
 import { of } from 'rxjs'
 import { catchError } from 'rxjs/operators'
 import { VideoDetails } from '../../shared-main/video/video-details.model'
@@ -22,6 +22,7 @@ type DownloadType = 'video-generate' | 'video-files' | 'subtitle-files'
   selector: 'my-video-download',
   templateUrl: './video-download.component.html',
   styleUrls: [ './video-download.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     SubtitleFilesDownloadComponent,
     VideoFilesDownloadComponent,
@@ -42,6 +43,8 @@ export class VideoDownloadComponent {
   readonly modal = viewChild<ElementRef>('modal')
 
   readonly videoPassword = input<string>(undefined)
+
+  readonly modalClosed = output()
 
   video: VideoDetails
   type: DownloadType = 'video-generate'
@@ -77,7 +80,7 @@ export class VideoDownloadComponent {
           this.originalVideoFile = source
         }
 
-        if (this.originalVideoFile || videoRequiresFileToken(this.video)) {
+        if (this.originalVideoFile || videoDownloadRequiresFileToken(this.video)) {
           this.videoFileTokenService.getVideoFileToken({ videoUUID: this.video.uuid, videoPassword: this.videoPassword() })
             .subscribe(({ token }) => {
               this.videoFileToken = token
@@ -92,14 +95,15 @@ export class VideoDownloadComponent {
     this.activeModal.shown.subscribe(() => {
       this.hooks.runAction('action:modal.video-download.shown', 'common')
     })
+
+    this.activeModal.hidden.subscribe(() => this.modalClosed.emit())
   }
 
   private getOriginalVideoFileObs () {
     if (!this.video.isLocal || !this.authService.isLoggedIn()) return of(undefined)
 
     const user = this.authService.getUser()
-    // User that can update the video can also get the original video file
-    if (!this.video.isUpdatableBy(user)) return of(undefined)
+    if (!this.video.canGetOriginalFile(user)) return of(undefined)
 
     return this.videoService.getSource(this.video.id)
       .pipe(catchError(err => {

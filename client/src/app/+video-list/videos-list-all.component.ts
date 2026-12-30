@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit, inject } from '@angular/core'
+import { Component, OnDestroy, OnInit, inject, ChangeDetectionStrategy } from '@angular/core'
 import { ActivatedRoute } from '@angular/router'
 import { ComponentPaginationLight, DisableForReuseHook, MetaService, ServerService } from '@app/core'
 import { HooksService } from '@app/core/plugins/hooks.service'
@@ -10,6 +10,7 @@ import { Subscription } from 'rxjs'
 
 @Component({
   templateUrl: './videos-list-all.component.html',
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     VideosListComponent
   ]
@@ -25,6 +26,7 @@ export class VideosListAllComponent implements OnInit, OnDestroy, DisableForReus
   getSyndicationItemsFunction = this.getSyndicationItems.bind(this)
 
   title: string
+  instanceName: string
 
   groupByDate: boolean
 
@@ -42,6 +44,7 @@ export class VideosListAllComponent implements OnInit, OnDestroy, DisableForReus
 
   ngOnInit () {
     this.serverConfig = this.serverService.getHTMLConfig()
+    this.instanceName = this.serverConfig.instance.name
 
     this.defaultSort = this.serverConfig.client.browseVideos.defaultSort as VideoSortField
     this.defaultScope = this.serverConfig.client.browseVideos.defaultScope as VideoFilterScope
@@ -57,6 +60,7 @@ export class VideosListAllComponent implements OnInit, OnDestroy, DisableForReus
     const params = {
       ...filters.toVideosAPIObject(),
 
+      includeScheduledLive: this.serverConfig.client.browseVideos.includeScheduledLive,
       videoPagination: { ...pagination },
       skipCount: true
     }

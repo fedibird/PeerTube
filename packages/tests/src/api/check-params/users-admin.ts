@@ -1,7 +1,5 @@
 /* oxlint-disable @typescript-eslint/no-unused-expressions,@typescript-eslint/require-await */
 
-import { checkBadCountPagination, checkBadSort, checkBadStartPagination } from '@tests/shared/checks.js'
-import { MockSmtpServer } from '@tests/shared/mock-servers/mock-email.js'
 import { omit } from '@peertube/peertube-core-utils'
 import { HttpStatusCode, UserAdminFlag, UserRole } from '@peertube/peertube-models'
 import {
@@ -15,6 +13,8 @@ import {
   PeerTubeServer,
   setAccessTokensToServers
 } from '@peertube/peertube-server-commands'
+import { checkBadCountPagination, checkBadSort, checkBadStartPagination } from '@tests/shared/checks.js'
+import { MockSmtpServer } from '@tests/shared/mock-servers/mock-email.js'
 
 describe('Test users admin API validators', function () {
   const path = '/api/v1/users/'
@@ -55,6 +55,19 @@ describe('Test users admin API validators', function () {
       const result = await server.users.generate('moderator2', UserRole.MODERATOR)
       moderatorId = result.userId
     }
+  })
+
+  describe('When autocompleting users', function () {
+    const path = '/api/v1/users/autocomplete'
+
+    it('Should fail without a search', async function () {
+      await makeGetRequest({ url: server.url, path, expectedStatus: HttpStatusCode.BAD_REQUEST_400 })
+      await makeGetRequest({ url: server.url, path, query: { search: '' }, expectedStatus: HttpStatusCode.BAD_REQUEST_400 })
+    })
+
+    it('Should succeed with the correct params', async function () {
+      await makeGetRequest({ url: server.url, path, query: { search: 'root' }, expectedStatus: HttpStatusCode.OK_200 })
+    })
   })
 
   describe('When listing users', function () {
@@ -305,6 +318,42 @@ describe('Test users admin API validators', function () {
       })
     })
 
+    it('Should fail to create an admin without the current password', async function () {
+      const fields = { ...baseCorrectParams, username: 'other_admin', email: 'other_admin@example.com', role: UserRole.ADMINISTRATOR }
+
+      await makePostBodyRequest({
+        url: server.url,
+        path,
+        token: server.accessToken,
+        fields,
+        expectedStatus: HttpStatusCode.BAD_REQUEST_400
+      })
+    })
+
+    it('Should fail to create an admin with an invalid current password', async function () {
+      const fields = {
+        ...baseCorrectParams,
+        username: 'other_admin',
+        email: 'other_admin@example.com',
+        role: UserRole.ADMINISTRATOR,
+        currentPassword: 'bad password'
+      }
+
+      await makePostBodyRequest({ url: server.url, path, token: server.accessToken, fields, expectedStatus: HttpStatusCode.FORBIDDEN_403 })
+    })
+
+    it('Should succeed to create an admin with the current password', async function () {
+      const fields = {
+        ...baseCorrectParams,
+        username: 'other_admin',
+        email: 'other_admin@example.com',
+        role: UserRole.ADMINISTRATOR,
+        currentPassword: server.store.user.password
+      }
+
+      await makePostBodyRequest({ url: server.url, path, token: server.accessToken, fields, expectedStatus: HttpStatusCode.OK_200 })
+    })
+
     it('Should succeed with the correct params', async function () {
       await makePostBodyRequest({
         url: server.url,
@@ -466,15 +515,17 @@ describe('Test users admin API validators', function () {
     })
 
     it('Should fail to update user role for a moderator', async function () {
-      const fields = { role: UserRole.MODERATOR }
-
-      await makePutBodyRequest({
-        url: server.url,
-        path: path + userId,
-        token: moderatorToken,
-        fields,
-        expectedStatus: HttpStatusCode.FORBIDDEN_403
-      })
+      for (const token of [ userToken, moderatorToken ]) {
+        for (const role of [ UserRole.MODERATOR, UserRole.ADMINISTRATOR ]) {
+          await makePutBodyRequest({
+            url: server.url,
+            path: path + userId,
+            token,
+            fields: { role },
+            expectedStatus: HttpStatusCode.FORBIDDEN_403
+          })
+        }
+      }
     })
 
     it('Should succeed to update a user with a moderator', async function () {
@@ -488,6 +539,26 @@ describe('Test users admin API validators', function () {
         token: moderatorToken,
         fields,
         expectedStatus: HttpStatusCode.NO_CONTENT_204
+      })
+    })
+
+    it('Should fail to give the admin role without the current password', async function () {
+      await makePutBodyRequest({
+        url: server.url,
+        path: path + userId,
+        token: server.accessToken,
+        fields: { role: UserRole.ADMINISTRATOR },
+        expectedStatus: HttpStatusCode.BAD_REQUEST_400
+      })
+    })
+
+    it('Should fail to give the admin role with an invalid current password', async function () {
+      await makePutBodyRequest({
+        url: server.url,
+        path: path + userId,
+        token: server.accessToken,
+        fields: { role: UserRole.ADMINISTRATOR, currentPassword: 'bad password' },
+        expectedStatus: HttpStatusCode.FORBIDDEN_403
       })
     })
 

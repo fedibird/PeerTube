@@ -6,7 +6,11 @@ import {
 } from '@peertube/peertube-core-utils'
 import MarkdownItClass from 'markdown-it'
 import markdownItEmoji from 'markdown-it-emoji/lib/light.mjs'
+import { parse } from 'node-html-parser'
 import sanitizeHtml from 'sanitize-html'
+
+type MarkdownIt = InstanceType<typeof MarkdownItClass>
+type MarkdownItWithPlainText = MarkdownIt & { plainText: string }
 
 const defaultSanitizeOptions = getDefaultSanitizeOptions()
 const textOnlySanitizeOptions = getTextOnlySanitizeOptions()
@@ -18,7 +22,7 @@ const markdownItForSafeHtml = new MarkdownItClass('default', { linkify: true, br
 
 const markdownItForPlainText = new MarkdownItClass('default', { linkify: false, breaks: true, html: false })
   .use(markdownItEmoji)
-  .use(plainTextPlugin)
+  .use(plainTextPlugin) as MarkdownItWithPlainText
 
 export const toSafeHtml = (text: string) => {
   if (!text) return ''
@@ -42,6 +46,13 @@ export const mdToPlainText = (text: string) => {
   return sanitizeHtml(markdownItForPlainText.plainText, textOnlySanitizeOptions)
 }
 
+export const mdToUnescapedPlainText = (text: string) => {
+  const plainText = mdToPlainText(text)
+  if (!plainText) return ''
+
+  return parse(plainText).text
+}
+
 export const toSafeMailHtml = (text: string) => {
   if (!text) return ''
 
@@ -52,19 +63,21 @@ export const toSafeMailHtml = (text: string) => {
 // Private
 // ---------------------------------------------------------------------------
 
-// Thanks: https://github.com/wavesheep/markdown-it-plain-text
-function plainTextPlugin (markdownIt: any) {
-  function plainTextRule (state: any) {
-    const text = scan(state.tokens)
+type MarkdownItState = InstanceType<MarkdownIt['core']['State']>
+type MarkdownItToken = MarkdownItState['tokens'][number]
 
-    markdownIt.plainText = text
+// Thanks: https://github.com/wavesheep/markdown-it-plain-text
+function plainTextPlugin (markdownIt: MarkdownIt) {
+  function plainTextRule (state: MarkdownItState) {
+    const text = scan(state.tokens)
+    ;(markdownIt as MarkdownItWithPlainText).plainText = text
   }
 
-  function scan (tokens: any[]) {
+  function scan (tokens: MarkdownItToken[]) {
     let lastSeparator = ''
     let text = ''
 
-    function buildSeparator (token: any) {
+    function buildSeparator (token: MarkdownItToken) {
       if (token.type === 'list_item_close') {
         lastSeparator = ', '
       }

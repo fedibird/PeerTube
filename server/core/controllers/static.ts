@@ -1,3 +1,4 @@
+import { FileStorage, HttpStatusCode } from '@peertube/peertube-models'
 import { injectQueryToPlaylistUrls } from '@server/lib/hls.js'
 import {
   asyncMiddleware,
@@ -8,11 +9,12 @@ import {
   optionalAuthenticate,
   privateM3U8PlaylistValidator
 } from '@server/middlewares/index.js'
+import { UploadImageModel } from '@server/models/application/upload-image.js'
 import cors from 'cors'
 import express from 'express'
 import { readJSON } from 'fs-extra/esm'
 import { readFile } from 'fs/promises'
-import { join } from 'path'
+import { basename, join, normalize, sep } from 'path'
 import { CONFIG } from '../initializers/config.js'
 import { DIRECTORIES, STATIC_PATHS } from '../initializers/constants.js'
 import { buildReinjectVideoFileTokenQuery, doReinjectVideoFileToken } from './shared/m3u8-playlist.js'
@@ -38,6 +40,7 @@ staticRouter.use(
 )
 staticRouter.use(
   [ STATIC_PATHS.WEB_VIDEOS, STATIC_PATHS.LEGACY_WEB_VIDEOS ],
+  refusePrivateDirectory,
   express.static(DIRECTORIES.WEB_VIDEOS.PUBLIC, { fallthrough: false }),
   handleStaticError
 )
@@ -66,8 +69,10 @@ staticRouter.use(
 
 // segments-sha256.json is frequently rewritten (on every new live segment), so we can't rely on express.static/sendFile
 // (stat + range read) that could read a truncated file if it's overwritten between the stat and the read
+// Use {0,} and not * in the filename pattern: path-to-regexp (express 4) replaces every * by (.*), which would turn
+// [a-z0-9-]* into [a-z0-9-](.*) and so would not match the live 'segments-sha256.json' file that has no prefix
 staticRouter.use(
-  STATIC_PATHS.STREAMING_PLAYLISTS.PRIVATE_HLS + ':videoUUID/:filename([a-z0-9-]*segments-sha256\\.json)',
+  STATIC_PATHS.STREAMING_PLAYLISTS.PRIVATE_HLS + ':videoUUID/:filename([a-z0-9-]{0,}segments-sha256\\.json)',
   hlsFileValidator,
   ...privateHLSStaticMiddlewares,
   asyncMiddleware(serveSha256Segments(DIRECTORIES.HLS_STREAMING_PLAYLIST.PRIVATE)),
@@ -85,7 +90,7 @@ staticRouter.use(
 
 // Same as above: avoid express.static for this frequently rewritten file to prevent serving truncated content
 staticRouter.use(
-  STATIC_PATHS.STREAMING_PLAYLISTS.HLS + '/:videoUUID/:filename([a-z0-9-]*segments-sha256\\.json)',
+  STATIC_PATHS.STREAMING_PLAYLISTS.HLS + '/:videoUUID/:filename([a-z0-9-]{0,}segments-sha256\\.json)',
   hlsFileValidator,
   asyncMiddleware(serveSha256Segments(DIRECTORIES.HLS_STREAMING_PLAYLIST.PUBLIC)),
   handleStaticError
@@ -93,6 +98,7 @@ staticRouter.use(
 
 staticRouter.use(
   STATIC_PATHS.STREAMING_PLAYLISTS.HLS,
+  refusePrivateDirectory,
   express.static(DIRECTORIES.HLS_STREAMING_PLAYLIST.PUBLIC, { fallthrough: false }),
   handleStaticError
 )
@@ -103,7 +109,17 @@ staticRouter.use(
 
 staticRouter.use(
   STATIC_PATHS.UPLOAD_IMAGES,
-  express.static(DIRECTORIES.UPLOAD_IMAGES, { fallthrough: false }),
+  express.static(DIRECTORIES.UPLOAD_IMAGES, {
+    // Files not on the file system may have been moved to object storage
+    fallthrough: true,
+    setHeaders: (res, filePath) => {
+      // Force a download instead of inline rendering to prevent XSS if the svg is opened directly
+      if (filePath.endsWith('.svg')) {
+        res.setHeader('Content-Disposition', 'attachment')
+      }
+    }
+  }),
+  asyncMiddleware(redirectUploadImageToObjectStorage),
   handleStaticError
 )
 
@@ -112,6 +128,33 @@ export {
 }
 
 // ---------------------------------------------------------------------------
+
+function refusePrivateDirectory (req: express.Request, res: express.Response, next: express.NextFunction) {
+  let path: string
+
+  try {
+    path = decodeURIComponent(req.path)
+  } catch {
+    return next() // express.static refuses malformed URLs
+  }
+
+  // Forbid /%70rivate/, //private/, /x/../private/), etc.: resolve the path the same way express.static does
+  if (normalize('.' + sep + path).split(sep)[0] !== 'private') return next()
+
+  return res.sendStatus(HttpStatusCode.NOT_FOUND_404)
+}
+
+// Our instance doesn't serve upload images stored in object storage,
+// but URLs published before they were moved there must keep working
+async function redirectUploadImageToObjectStorage (req: express.Request, res: express.Response) {
+  const image = await UploadImageModel.loadByFilename(basename(req.path))
+
+  if (!image?.isLocal() || image.storage !== FileStorage.OBJECT_STORAGE) {
+    return res.sendStatus(HttpStatusCode.NOT_FOUND_404)
+  }
+
+  return res.redirect(HttpStatusCode.FOUND_302, image.getLocalFileUrl())
+}
 
 function servePrivateHLSFile (req: express.Request, res: express.Response) {
   const path = join(DIRECTORIES.HLS_STREAMING_PLAYLIST.PRIVATE, req.params.videoUUID, req.params.filename)

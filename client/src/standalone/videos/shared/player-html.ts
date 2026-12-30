@@ -42,10 +42,10 @@ export class PlayerHTML {
     errorBlock.style.display = 'flex'
 
     const errorTitle = document.getElementById('error-title')
-    errorTitle.innerHTML = peertubeTranslate('Sorry', translations)
+    errorTitle.textContent = peertubeTranslate('Sorry', translations)
 
     const errorText = document.getElementById('error-content')
-    errorText.innerHTML = translatedText
+    errorText.textContent = translatedText
 
     document.getElementById('error-details').style.display = 'none'
 
@@ -74,11 +74,6 @@ export class PlayerHTML {
       if (incorrectPassword) {
         const videoPasswordError = document.getElementById('video-password-error')
         videoPasswordError.innerText = peertubeTranslate('Incorrect password, please enter a correct password', translations)
-        videoPasswordError.style.transform = 'scale(1.2)'
-
-        setTimeout(() => {
-          videoPasswordError.style.transform = 'scale(1)'
-        }, 500)
       }
 
       const videoPasswordSubmitButton = document.getElementById('video-password-submit')

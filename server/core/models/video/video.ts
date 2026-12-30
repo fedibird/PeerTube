@@ -5,6 +5,8 @@ import {
   ThumbnailAspectRatio,
   UserRight,
   Video,
+  VideoAIUsage,
+  VideoCommercialContent,
   VideoDetails,
   VideoFile,
   VideoFileStream,
@@ -14,18 +16,24 @@ import {
   VideoObject,
   VideoPrivacy,
   VideoRateType,
+  VideoRecommendationScope,
   VideoState,
   VideoStreamingPlaylistType,
   VideoSummary,
+  type VideoAIUsageType,
   type VideoCommentPolicyType,
+  type VideoCommercialContentType,
   type VideoEmbedPrivacyPolicyType,
   type VideoPrivacyType,
+  type VideoRecommendationScopeType,
   type VideoStateType
 } from '@peertube/peertube-models'
-import { uuidToShort } from '@peertube/peertube-node-utils'
+import { peertubeTruncate, uuidToShort } from '@peertube/peertube-node-utils'
 import { AttributesOnly } from '@peertube/peertube-typescript-utils'
+import { afterCommitIfTransaction } from '@server/helpers/database-utils.js'
+import { Memoize } from '@server/helpers/memoize.js'
 import { getPrivaciesForFederation } from '@server/helpers/video.js'
-import { isPrivacyForFederation } from '@server/lib/activitypub/videos/federate.js'
+import { MVideoToFederate, isPrivacyForFederation } from '@server/lib/activitypub/videos/federate.js'
 import { InternalEventEmitter } from '@server/lib/internal-event-emitter.js'
 import { LiveManager } from '@server/lib/live/live-manager.js'
 import {
@@ -35,14 +43,14 @@ import {
   removeWebVideoObjectStorage
 } from '@server/lib/object-storage/index.js'
 import { tracer } from '@server/lib/opentelemetry/tracing.js'
-import { getHLSDirectory, getHLSRedundancyDirectory, getHLSResolutionPlaylistFilename } from '@server/lib/paths.js'
+import { getHLSDirectory, getHLSResolutionPlaylistFilename } from '@server/lib/paths.js'
 import { Hooks } from '@server/lib/plugins/hooks.js'
+import { buildLocalTrackerUrls } from '@server/lib/tracker-urls.js'
 import { VideoPathManager } from '@server/lib/video-path-manager.js'
 import { isVideoInPrivateDirectory } from '@server/lib/video-privacy.js'
 import { getServerActor } from '@server/models/application/application.js'
 import { ModelCache } from '@server/models/shared/model-cache.js'
 import { MVideoSource } from '@server/types/models/video/video-source.js'
-import Bluebird from 'bluebird'
 import { remove } from 'fs-extra/esm'
 import { FindOptions, Includeable, Op, QueryTypes, Sequelize, Transaction } from 'sequelize'
 import {
@@ -68,9 +76,8 @@ import {
   Table,
   UpdatedAt
 } from 'sequelize-typescript'
-import { peertubeTruncate } from '../../helpers/core-utils.js'
 import { isActivityPubUrlValid } from '../../helpers/custom-validators/activitypub/misc.js'
-import { isArray, isBooleanValid, isUUIDValid } from '../../helpers/custom-validators/misc.js'
+import { isBooleanValid, isUUIDValid } from '../../helpers/custom-validators/misc.js'
 import {
   isNSFWFlagsValid,
   isNSFWSummaryValid,
@@ -81,24 +88,21 @@ import {
   isVideoStateValid,
   isVideoSupportValid
 } from '../../helpers/custom-validators/videos.js'
-import { logger, loggerTagsFactory } from '../../helpers/logger.js'
+import { createLogger } from '../../helpers/logger.js'
 import { CONFIG } from '../../initializers/config.js'
-import { ACTIVITY_PUB, CONSTRAINTS_FIELDS, WEBSERVER } from '../../initializers/constants.js'
+import { ACTIVITY_PUB, CONSTRAINTS_FIELDS, MEMOIZE_LENGTH, MEMOIZE_TTL, WEBSERVER } from '../../initializers/constants.js'
 import { sendDeleteVideo } from '../../lib/activitypub/send/index.js'
 import type {
   MAccountId,
   MChannel,
   MChannelId,
-  MStoryboard,
   MStreamingPlaylist,
   MStreamingPlaylistFilesVideo,
   MUserAccountId,
   MVideo,
   MVideoAP,
-  MVideoAPLight,
   MVideoAccountLight,
   MVideoAccountLightBlacklistAllFiles,
-  MVideoCaptionLanguageUrl,
   MVideoDetails,
   MVideoFileVideo,
   MVideoFormattable,
@@ -106,10 +110,12 @@ import type {
   MVideoFull,
   MVideoId,
   MVideoImmutable,
+  MVideoOutbox,
   MVideoOwned,
   MVideoSeo,
   MVideoSummary,
   MVideoThumbnails,
+  MVideoThumbnailsBlacklist,
   MVideoWithAllFiles,
   MVideoWithBlacklist,
   MVideoWithFile,
@@ -131,6 +137,7 @@ import {
   buildSQLAttributes,
   buildTrigramSearchIndex,
   buildWhereIdOrUUID,
+  bumpUpdatedAt,
   doesExist,
   getVideoSort,
   isOutdated,
@@ -161,7 +168,7 @@ import { TagModel } from './tag.js'
 import { ThumbnailModel, thumbnailAPIAttributes } from './thumbnail.js'
 import { VideoBlacklistModel } from './video-blacklist.js'
 import { VideoCaptionModel } from './video-caption.js'
-import { SummaryOptions, VideoChannelModel, ScopeNames as VideoChannelScopeNames } from './video-channel.js'
+import { VideoChannelModel, ScopeNames as VideoChannelScopeNames } from './video-channel.js'
 import { VideoCommentModel } from './video-comment.js'
 import { VideoFileModel } from './video-file.js'
 import { VideoImportModel } from './video-import.js'
@@ -174,7 +181,7 @@ import { VideoSourceModel } from './video-source.js'
 import { VideoStreamingPlaylistModel } from './video-streaming-playlist.js'
 import { VideoTagModel } from './video-tag.js'
 
-const lTags = loggerTagsFactory('video')
+const logger = createLogger('video')
 
 const videoSummaryAttributes = [
   'id',
@@ -222,7 +229,7 @@ export type ForAPIOptions = {
             {
               withAccount: true,
               withAccountBlockerIds: options.withAccountBlockerIds
-            } as SummaryOptions
+            }
           ]
         }),
         required: true
@@ -387,6 +394,14 @@ export type ForAPIOptions = {
         { name: 'id', order: 'ASC' }
       ]
     },
+    {
+      // Must match the "-originallyPublishedAt" sort expression of VideosIdListQueryBuilder
+      name: 'video_published_at_for_order',
+      fields: [
+        Sequelize.literal('(COALESCE("originallyPublishedAt", "publishedAt")) DESC') as any,
+        { name: 'id', order: 'ASC' }
+      ]
+    },
     { fields: [ 'duration' ] },
     {
       fields: [
@@ -394,7 +409,11 @@ export type ForAPIOptions = {
         { name: 'id', order: 'ASC' }
       ]
     },
-    { fields: [ 'channelId' ] },
+    {
+      // Channel videos are sorted by publishedAt by default (with id tie-break)
+      name: 'video_channel_id_published_at_id',
+      fields: [ 'channelId', { name: 'publishedAt', order: 'DESC' }, { name: 'id', order: 'ASC' } ]
+    },
     {
       fields: [ 'originallyPublishedAt' ],
       where: {
@@ -583,6 +602,21 @@ export class VideoModel extends SequelizeModel<VideoModel> {
   declare embedPrivacyPolicy: VideoEmbedPrivacyPolicyType
 
   @AllowNull(false)
+  @Default(VideoRecommendationScope.ALL)
+  @Column
+  declare recommendationScope: VideoRecommendationScopeType
+
+  @AllowNull(false)
+  @Default(VideoAIUsage.NOT_SPECIFIED)
+  @Column
+  declare aiUsage: VideoAIUsageType
+
+  @AllowNull(false)
+  @Default(VideoCommercialContent.NONE)
+  @Column
+  declare commercialContent: VideoCommercialContentType
+
+  @AllowNull(false)
   @Column
   declare waitTranscoding: boolean
 
@@ -602,6 +636,11 @@ export class VideoModel extends SequelizeModel<VideoModel> {
   @Column
   declare inputFileUpdatedAt: Date
 
+  // To skip updates older than the stored state
+  @AllowNull(true)
+  @Column
+  declare remoteUpdatedAt: Date
+
   @CreatedAt
   declare createdAt: Date
 
@@ -617,6 +656,16 @@ export class VideoModel extends SequelizeModel<VideoModel> {
   @Default(null)
   @Column
   declare originallyPublishedAt: Date
+
+  @AllowNull(true)
+  @Default(null)
+  @Column
+  declare firstPublishedAt: Date
+
+  @AllowNull(true)
+  @Default(null)
+  @Column
+  declare sitemapContentUpdatedAt: Date
 
   @ForeignKey(() => VideoChannelModel)
   @Column
@@ -695,7 +744,8 @@ export class VideoModel extends SequelizeModel<VideoModel> {
       name: 'videoId',
       allowNull: false
     },
-    onDelete: 'cascade'
+    onDelete: 'cascade',
+    hooks: true // To destroy files too
   })
   declare VideoStreamingPlaylists: Awaited<VideoStreamingPlaylistModel>[]
 
@@ -828,6 +878,9 @@ export class VideoModel extends SequelizeModel<VideoModel> {
   })
   declare Storyboard: Awaited<StoryboardModel>
 
+  // Not a column: languages of the video captions, only set when listing videos
+  declare captionLanguages?: string[]
+
   @AfterCreate
   static notifyCreate (video: MVideo) {
     InternalEventEmitter.Instance.emit('video-created', { video })
@@ -846,15 +899,19 @@ export class VideoModel extends SequelizeModel<VideoModel> {
   // ---------------------------------------------------------------------------
 
   @BeforeDestroy
-  static async beforeDestroyHook (instance: VideoModel, options: { transaction: Transaction }) {
-    const videoFull = await this.loadFull(instance.id, options.transaction)
+  static beforeDestroyHook (instance: VideoModel, options: { transaction: Transaction }) {
+    return logger.withContext([ instance.uuid ], async () => {
+      // We need infohashes to save the magnet URIs of the video in its abuses
+      const video = await this.loadAP(instance.id, options.transaction)
 
-    this.stopLiveIfNeeded(videoFull)
-    this.invalidateCache(videoFull)
+      this.stopLiveIfNeeded(video)
 
-    await this.sendDelete(videoFull, options.transaction)
-    await this.saveEssentialDataToAbuses(videoFull, options.transaction)
-    await this.removeFiles(videoFull, options.transaction)
+      afterCommitIfTransaction(options.transaction, () => this.invalidateCache(video))
+
+      await this.sendDelete(video, options.transaction)
+      await this.saveEssentialDataToAbuses(video, options.transaction)
+      await this.removeFiles(video, options.transaction)
+    })
   }
 
   static stopLiveIfNeeded (instance: MVideo) {
@@ -870,7 +927,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
     ModelCache.Instance.invalidateCache('video', instance.id)
   }
 
-  static async sendDelete (instance: MVideoFull, transaction: Transaction) {
+  static async sendDelete (instance: MVideoAccountLight, transaction: Transaction) {
     if (!instance.isLocal()) return undefined
     if (!isPrivacyForFederation(instance.privacy)) return undefined
 
@@ -878,46 +935,60 @@ export class VideoModel extends SequelizeModel<VideoModel> {
   }
 
   static async removeFiles (instance: MVideoWithAllFiles, transaction: Transaction) {
-    const tasks: Promise<any>[] = []
+    if (!instance.isLocal()) return undefined
 
-    logger.info('Removing files of video ' + instance.url)
-
-    if (instance.isLocal()) {
-      if (!Array.isArray(instance.VideoFiles)) {
-        instance.VideoFiles = await instance.$get('VideoFiles', { transaction })
-      }
-
-      // Remove physical files and torrents
-      instance.VideoFiles.forEach(file => {
-        tasks.push(instance.removeWebVideoFile(file))
-      })
-
-      // Remove playlists file
-      if (!Array.isArray(instance.VideoStreamingPlaylists)) {
-        instance.VideoStreamingPlaylists = await instance.$get('VideoStreamingPlaylists', { transaction })
-      }
-
-      for (const p of instance.VideoStreamingPlaylists) {
-        // Captions will be automatically deleted
-        tasks.push(instance.removeAllStreamingPlaylistFiles({ playlist: p, deleteCaptionPlaylists: false }))
-      }
-
-      // Remove source files
-      const promiseRemoveSources = VideoSourceModel.listAll(instance.id, transaction)
-        .then(sources => Promise.all(sources.map(s => instance.removeOriginalFile(s))))
-
-      tasks.push(promiseRemoveSources)
+    // Load them now, they will not exist anymore after the commit
+    if (!Array.isArray(instance.VideoFiles)) {
+      instance.VideoFiles = await instance.$get('VideoFiles', { transaction })
     }
 
-    // Do not wait video deletion because we could be in a transaction
-    Promise.all(tasks)
-      .then(() => logger.info('Removed files of video %s.', instance.url))
-      .catch(err => logger.error('Some errors when removing files of video %s in before destroy hook.', instance.uuid, { err }))
+    if (!Array.isArray(instance.VideoStreamingPlaylists)) {
+      instance.VideoStreamingPlaylists = await instance.$get('VideoStreamingPlaylists', { transaction })
+    }
+
+    for (const playlist of instance.VideoStreamingPlaylists as MStreamingPlaylistFilesVideo[]) {
+      if (!Array.isArray(playlist.VideoFiles)) {
+        playlist.VideoFiles = await playlist.$get('VideoFiles', { transaction })
+      }
+    }
+
+    const sources = await VideoSourceModel.listAll(instance.id, transaction)
+
+    afterCommitIfTransaction(transaction, () => {
+      this.removeFilesOfDeletedVideo(instance, sources)
+        .then(() => logger.info('Removed files of video %s.', instance.url))
+        .catch(err => logger.error('Some errors when removing files of deleted video %s.', instance.uuid, { err }))
+    })
 
     return undefined
   }
 
-  static async saveEssentialDataToAbuses (instance: MVideoFull & MVideoFormattableDetails, transaction: Transaction) {
+  private static async removeFilesOfDeletedVideo (instance: MVideoWithAllFiles, sources: MVideoSource[]) {
+    // A job of another process may be writing files of this video: wait for it before removing them
+    const videoFileMutexReleaser = await VideoPathManager.Instance.lockFiles(instance.uuid)
+
+    try {
+      logger.info('Removing files of video ' + instance.url)
+
+      await Promise.all([
+        // Remove physical files and torrents
+        ...instance.VideoFiles.map(file => instance.removeWebVideoFile(file)),
+
+        // Remove playlists file (captions will be automatically deleted)
+        // The whole HLS directory is removed, including files added by a job while we were waiting for the lock
+        ...instance.VideoStreamingPlaylists.map(p =>
+          instance.removeAllStreamingPlaylistFiles({ playlist: p, deleteCaptionPlaylists: false })
+        ),
+
+        // Remove source files
+        ...sources.map(s => instance.removeOriginalFile(s))
+      ])
+    } finally {
+      videoFileMutexReleaser()
+    }
+  }
+
+  static async saveEssentialDataToAbuses (instance: MVideoFormattableDetails, transaction: Transaction) {
     const tasks: Promise<any>[] = []
 
     const videoAbuses = await instance.$get('VideoAbuses', { transaction })
@@ -970,7 +1041,26 @@ export class VideoModel extends SequelizeModel<VideoModel> {
       .then(rows => rows.map(r => r.id))
   }
 
-  static listAllAndSharedByActorForOutbox (actorIdArg: number, start: number, count: number) {
+  static async batchListIds (options: {
+    lastId: number
+    batchSize: number
+  }) {
+    const { lastId, batchSize } = options
+
+    const rows = await this.sequelize.query<{ id: number }>(
+      'SELECT "video"."id" FROM "video" WHERE "video"."id" > :lastId ORDER BY "video"."id" ASC LIMIT :batchSize',
+      { replacements: { lastId, batchSize }, type: QueryTypes.SELECT }
+    )
+
+    return rows.map(r => r.id)
+  }
+
+  // Returns partially loaded videos: only what is needed to build outbox activities
+  static listAllAndSharedByActorForOutbox (
+    actorIdArg: number,
+    start: number,
+    count: number
+  ): Promise<{ data: MVideoOutbox[], total: number }> {
     const actorId = forceNumber(actorIdArg)
 
     function getRawQuery (select: string) {
@@ -983,33 +1073,25 @@ export class VideoModel extends SequelizeModel<VideoModel> {
         'INNER JOIN "video" AS "Video" ON "Video"."id" = "VideoShare"."videoId" ' +
         'WHERE "VideoShare"."actorId" = ' + actorId
 
-      return `(${queryVideo}) UNION (${queryVideoShare})`
+      return { queryVideo, queryVideoShare }
     }
 
     const rawQuery = getRawQuery('"Video"."id"')
     const rawCountQuery = getRawQuery('COUNT("Video"."id") as "total"')
 
+    // Outbox activities only reference the video URL: only include what is needed to build them (audience, actor, share URL)
     const query = {
       distinct: true,
       offset: start,
       limit: count,
-      order: getVideoSort('-createdAt', [ 'Tags', 'name', 'ASC' ]),
+      order: getVideoSort('-createdAt'),
       where: {
         id: {
-          [Op.in]: Sequelize.literal('(' + rawQuery + ')')
+          [Op.in]: Sequelize.literal(`((${rawQuery.queryVideo}) UNION (${rawQuery.queryVideoShare}))`)
         },
         [Op.or]: getPrivaciesForFederation()
       },
       include: [
-        {
-          attributes: [ 'filename', 'language', 'storage', 'fileUrl' ],
-          model: VideoCaptionModel.unscoped(),
-          required: false
-        },
-        {
-          model: StoryboardModel.unscoped(),
-          required: false
-        },
         {
           attributes: [ 'id', 'url' ],
           model: VideoShareModel.unscoped(),
@@ -1026,13 +1108,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
                 actorId
               }
             ]
-          },
-          include: [
-            {
-              attributes: [ 'id', 'url' ],
-              model: ActorModel.unscoped()
-            }
-          ]
+          }
         },
         {
           model: VideoChannelModel.unscoped(),
@@ -1056,34 +1132,21 @@ export class VideoModel extends SequelizeModel<VideoModel> {
               required: true
             }
           ]
-        },
-        {
-          model: VideoStreamingPlaylistModel.unscoped(),
-          required: false,
-          include: [
-            {
-              model: VideoFileModel,
-              required: false
-            }
-          ]
-        },
-        VideoLiveModel.unscoped(),
-        VideoFileModel,
-        TagModel
+        }
       ]
     }
 
-    return Bluebird.all([
-      VideoModel.scope(ScopeNames.WITH_THUMBNAILS).findAll(query),
-      VideoModel.sequelize.query<{ total: string }>(rawCountQuery, { type: QueryTypes.SELECT })
+    return Promise.all([
+      VideoModel.findAll(query),
+      // UNION ALL to not merge the 2 count rows if they have the same total
+      VideoModel.sequelize.query<{ total: string }>(
+        `(${rawCountQuery.queryVideo}) UNION ALL (${rawCountQuery.queryVideoShare})`,
+        { type: QueryTypes.SELECT }
+      )
     ]).then(([ rows, totals ]) => {
-      // totals: totalVideos + totalVideoShares
-      let totalVideos = 0
-      let totalVideoShares = 0
-      if (totals[0]) totalVideos = parseInt(totals[0].total, 10)
-      if (totals[1]) totalVideoShares = parseInt(totals[1].total, 10)
+      // Sum of the videos and video shares counts
+      const total = totals.reduce((acc, r) => acc + parseInt(r.total, 10), 0)
 
-      const total = totalVideos + totalVideoShares
       return {
         data: rows,
         total
@@ -1102,6 +1165,33 @@ export class VideoModel extends SequelizeModel<VideoModel> {
     }
 
     const result = await VideoModel.findAll(options)
+
+    return result.map(v => v.uuid)
+  }
+
+  static async listStreamableLiveUUIDsOfAccount (accountId: number) {
+    const options = {
+      attributes: [ 'uuid' ],
+      where: {
+        isLive: true,
+        remote: false,
+        state: {
+          [Op.in]: [ VideoState.WAITING_FOR_LIVE, VideoState.PUBLISHED ]
+        }
+      },
+      include: [
+        {
+          attributes: [],
+          required: true,
+          model: VideoChannelModel.unscoped(),
+          where: {
+            accountId
+          }
+        }
+      ]
+    }
+
+    const result = await VideoModel.unscoped().findAll(options)
 
     return result.map(v => v.uuid)
   }
@@ -1127,6 +1217,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
         | 'categoryOneOf'
         | 'licenceOneOf'
         | 'languageOneOf'
+        | 'aiUsageOneOf'
         | 'host'
         | 'autoTagOneOf'
         | 'stateOneOf'
@@ -1149,11 +1240,13 @@ export class VideoModel extends SequelizeModel<VideoModel> {
         | 'hasWebVideoFiles'
         | 'search'
         | 'excludeAlreadyWatched'
+        | 'excludeVideoIds'
         | 'hasRedundancy'
         | 'redundancyStrategy'
         | 'includeRedundancy'
         | 'localRedundancy'
         | 'tableAttributes'
+        | 'idRange'
       >
   ) {
     if (options.skipPrivateIncludeCheck !== true) {
@@ -1175,6 +1268,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
         'categoryOneOf',
         'licenceOneOf',
         'languageOneOf',
+        'aiUsageOneOf',
         'host',
         'autoTagOneOf',
         'stateOneOf',
@@ -1197,11 +1291,13 @@ export class VideoModel extends SequelizeModel<VideoModel> {
         'hasWebVideoFiles',
         'search',
         'excludeAlreadyWatched',
+        'excludeVideoIds',
         'redundancyStrategy',
         'hasRedundancy',
         'localRedundancy',
         'includeRedundancy',
-        'tableAttributes'
+        'tableAttributes',
+        'idRange'
       ]),
 
       serverAccountIdForBlock: serverActor.Account.id,
@@ -1227,6 +1323,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
     categoryOneOf?: number[]
     licenceOneOf?: number[]
     languageOneOf?: string[]
+    aiUsageOneOf?: VideoAIUsageType[]
     tagsOneOf?: string[]
     tagsAllOf?: string[]
     privacyOneOf?: VideoPrivacyType[]
@@ -1274,6 +1371,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
         'categoryOneOf',
         'licenceOneOf',
         'languageOneOf',
+        'aiUsageOneOf',
         'autoTagOneOf',
         'tagsOneOf',
         'tagsAllOf',
@@ -1391,16 +1489,25 @@ export class VideoModel extends SequelizeModel<VideoModel> {
     return queryBuilder.queryVideo({ id, transaction, type: 'thumbnails' })
   }
 
+  static loadWithThumbnailsAndBlacklist (id: number | string, transaction?: Transaction): Promise<MVideoThumbnailsBlacklist> {
+    const queryBuilder = new VideoModelGetQueryBuilder(VideoModel.sequelize)
+
+    return queryBuilder.queryVideo({ id, transaction, type: 'thumbnails-blacklist' })
+  }
+
   static loadWithBlacklist (id: number | string, transaction?: Transaction): Promise<MVideoWithBlacklist> {
     const queryBuilder = new VideoModelGetQueryBuilder(VideoModel.sequelize)
 
     return queryBuilder.queryVideo({ id, transaction, type: 'blacklist' })
   }
 
-  static loadForSEO (id: number | string, transaction?: Transaction): Promise<MVideoSeo> {
+  // Watch/embed page HTML is rebuilt on every request: cache the video so a burst of hits on the same video
+  // doesn't replay the SEO queries (video + web video files + streaming playlist files)
+  @Memoize({ promise: true, max: MEMOIZE_LENGTH.VIDEO_SEO, maxAge: MEMOIZE_TTL.VIDEO_SEO })
+  static loadForSEO (id: number | string): Promise<MVideoSeo> {
     const queryBuilder = new VideoModelGetQueryBuilder(VideoModel.sequelize)
 
-    return queryBuilder.queryVideo({ id, transaction, type: 'seo' })
+    return queryBuilder.queryVideo({ id, type: 'seo' })
   }
 
   static loadImmutableAttributes (id: number | string, t?: Transaction): Promise<MVideoImmutable> {
@@ -1477,16 +1584,29 @@ export class VideoModel extends SequelizeModel<VideoModel> {
     return queryBuilder.queryVideo({ url, transaction, type: 'account-blacklist-files' })
   }
 
-  static loadFull (id: number | string, t?: Transaction, userId?: number): Promise<MVideoFull> {
+  static loadFull (id: number | string, t?: Transaction): Promise<MVideoFull> {
     const queryBuilder = new VideoModelGetQueryBuilder(VideoModel.sequelize)
 
-    return queryBuilder.queryVideo({ id, transaction: t, type: 'full', userId })
+    return queryBuilder.queryVideo({ id, transaction: t, type: 'full' })
+  }
+
+  // Contains everything needed to build the ActivityPub object of the video
+  static loadAP (id: number | string, t?: Transaction): Promise<MVideoAP> {
+    const queryBuilder = new VideoModelGetQueryBuilder(VideoModel.sequelize)
+
+    return queryBuilder.queryVideo({ id, transaction: t, type: 'ap' })
   }
 
   static loadWithRights (id: number | string, t?: Transaction, userId?: number): Promise<MVideoWithRights> {
     const queryBuilder = new VideoModelGetQueryBuilder(VideoModel.sequelize)
 
     return queryBuilder.queryVideo({ id, transaction: t, type: 'account-blacklist', userId })
+  }
+
+  static loadByUrlWithRights (url: string, t?: Transaction): Promise<MVideoWithRights> {
+    const queryBuilder = new VideoModelGetQueryBuilder(VideoModel.sequelize)
+
+    return queryBuilder.queryVideo({ url, transaction: t, type: 'account-blacklist' })
   }
 
   static loadForGetAPI (parameters: {
@@ -1647,21 +1767,20 @@ export class VideoModel extends SequelizeModel<VideoModel> {
     return VideoModel.update({ support: ofChannel.support }, options)
   }
 
-  static async getAllIdsFromChannel (options: {
+  // Only the attributes needed to know if these videos have to be federated
+  static listForFederationFromChannel (options: {
     videoChannel: MChannelId
     count: number
-  }): Promise<number[]> {
+  }): Promise<MVideoToFederate[]> {
     const { videoChannel, count } = options
 
-    const videos = await VideoModel.findAll({
-      attributes: [ 'id' ],
+    return VideoModel.findAll({
+      attributes: [ 'uuid', 'privacy', 'state' ],
       where: {
         channelId: videoChannel.id
       },
       limit: count
     })
-
-    return videos.map(v => v.id)
   }
 
   static async getAllIdsByAccount (options: {
@@ -1717,6 +1836,43 @@ export class VideoModel extends SequelizeModel<VideoModel> {
       .then(rows => rows.map(r => r[field]))
   }
 
+  // Group available videos by ranges of idsPerPage ids, so pages don't shift when a video is deleted
+  static async listIdRangePages (
+    options:
+      & Pick<BuildVideosListQueryOptions, 'nsfw' | 'nsfwFlagsIncluded' | 'nsfwFlagsExcluded' | 'isLocal' | 'displayOnlyForFollower'>
+      & {
+        idsPerPage: number
+      }
+  ): Promise<{ page: number, lastUpdatedAt: Date }[]> {
+    const serverActor = await getServerActor()
+    const idsPerPage = forceNumber(options.idsPerPage)
+
+    const queryOptions: BuildVideosListQueryOptions = {
+      ...pick(options, [ 'nsfw', 'nsfwFlagsIncluded', 'nsfwFlagsExcluded', 'isLocal', 'displayOnlyForFollower' ]),
+
+      attributes: [
+        `("video"."id" - 1) / ${idsPerPage} + 1 AS "page"`,
+        `MAX(COALESCE("video"."sitemapContentUpdatedAt", "video"."publishedAt")) AS "lastUpdatedAt"`
+      ],
+      group: 'GROUP BY "page"',
+      // Aggregate on all videos: no sort/pagination, and use the follower filter adapted to aggregations
+      isCount: true,
+      start: undefined,
+      count: undefined,
+      sort: undefined,
+      serverAccountIdForBlock: serverActor.Account.id,
+      trendingDays: CONFIG.TRENDING.VIDEOS.INTERVAL_DAYS
+    }
+
+    const queryBuilder = new VideosIdListQueryBuilder(VideoModel.sequelize)
+
+    const rows = await queryBuilder.queryVideoIds(queryOptions)
+
+    return rows
+      .map(r => ({ page: forceNumber(r.page), lastUpdatedAt: new Date(r.lastUpdatedAt) }))
+      .sort((a, b) => a.page - b.page)
+  }
+
   static buildTrendingQuery (trendingDays: number) {
     return {
       attributes: [],
@@ -1767,7 +1923,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
   }
 
   static channelHasNSFWContent (channelId: number) {
-    const query = 'SELECT 1 FROM "video" WHERE "nsfw" IS TRUE AND "channelId" = $channelId AND privacy = $privacy LIMIT 1'
+    const query = 'SELECT 1 FROM "video" WHERE "nsfw" = true AND "channelId" = $channelId AND privacy = $privacy LIMIT 1'
 
     return doesExist({ sequelize: this.sequelize, query, bind: { channelId, privacy: VideoPrivacy.PUBLIC } })
   }
@@ -1775,7 +1931,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
   static playlistHasPublicNSFWContent (playlistId: number) {
     const query = 'SELECT 1 FROM "video" ' +
       'INNER JOIN "videoPlaylistElement" ON "videoPlaylistElement"."videoId" = "video"."id" ' +
-      'WHERE "video"."nsfw" IS TRUE AND "videoPlaylistElement"."videoPlaylistId" = $playlistId AND privacy = $privacy ' +
+      'WHERE "video"."nsfw" = true AND "videoPlaylistElement"."videoPlaylistId" = $playlistId AND privacy = $privacy ' +
       'LIMIT 1'
 
     return doesExist({ sequelize: this.sequelize, query, bind: { playlistId, privacy: VideoPrivacy.PUBLIC } })
@@ -1979,28 +2135,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
   // ---------------------------------------------------------------------------
 
   async replaceAndSaveThumbnails (thumbnails: MThumbnail[], transaction?: Transaction) {
-    if (thumbnails.length === 0) {
-      throw new Error('Cannot replace thumbnails with an empty array, at least one thumbnail is required')
-    }
-
-    let oldThumbnails = Array.isArray(this.Thumbnails)
-      ? [ ...this.Thumbnails ]
-      : []
-
-    this.Thumbnails = []
-
-    for (const thumbnail of thumbnails) {
-      thumbnail.videoId = this.id
-
-      const savedThumbnail = await thumbnail.save({ transaction })
-      oldThumbnails = oldThumbnails.filter(t => t.id !== savedThumbnail.id)
-
-      this.Thumbnails.push(savedThumbnail)
-    }
-
-    for (const oldThumbnail of oldThumbnails) {
-      await oldThumbnail.destroy({ transaction })
-    }
+    this.Thumbnails = await ThumbnailModel.replaceAllOf({ thumbnails, videoId: this.id, transaction })
   }
 
   // ---------------------------------------------------------------------------
@@ -2011,6 +2146,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
     return maxBy(this.filterThumbnails(ratio, maxWidth), 'width')
   }
 
+  // Deprecated, use getBestThumbnailUrl instead
   getBestThumbnailStaticPath (
     this: Pick<MVideoThumbnails, 'Thumbnails' | 'filterThumbnails' | 'getBestThumbnail'>,
     ratio: ThumbnailAspectRatio,
@@ -2028,6 +2164,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
     return minBy(this.filterThumbnails(ratio), 'width')
   }
 
+  // Deprecated, use getSmallestThumbnailUrl instead
   getSmallestThumbnailStaticPath (
     this: Pick<MVideoThumbnails, 'Thumbnails' | 'filterThumbnails' | 'getSmallestThumbnail'>,
     ratio: ThumbnailAspectRatio
@@ -2036,6 +2173,27 @@ export class VideoModel extends SequelizeModel<VideoModel> {
     if (!thumbnail) return null
 
     return thumbnail.getFileStaticPath()
+  }
+
+  getBestThumbnailUrl (
+    this: Pick<MVideoThumbnails, 'Thumbnails' | 'filterThumbnails' | 'getBestThumbnail'>,
+    ratio: ThumbnailAspectRatio,
+    maxWidth?: number
+  ) {
+    const thumbnail = this.getBestThumbnail(ratio, maxWidth)
+    if (!thumbnail) return null
+
+    return thumbnail.getLocalFileUrl()
+  }
+
+  getSmallestThumbnailUrl (
+    this: Pick<MVideoThumbnails, 'Thumbnails' | 'filterThumbnails' | 'getSmallestThumbnail'>,
+    ratio: ThumbnailAspectRatio
+  ) {
+    const thumbnail = this.getSmallestThumbnail(ratio)
+    if (!thumbnail) return null
+
+    return thumbnail.getLocalFileUrl()
   }
 
   filterThumbnails (this: Pick<MVideoThumbnails, 'Thumbnails'>, ratio: ThumbnailAspectRatio, maxWidth?: number) {
@@ -2120,32 +2278,6 @@ export class VideoModel extends SequelizeModel<VideoModel> {
     )
   }
 
-  async lightAPToFullAP (this: MVideoAPLight, transaction: Transaction): Promise<MVideoAP> {
-    const videoAP = this as MVideoAP
-
-    const getCaptions = () => {
-      if (isArray(videoAP.VideoCaptions)) return videoAP.VideoCaptions
-
-      return this.$get('VideoCaptions', {
-        attributes: [ 'filename', 'language', 'fileUrl', 'storage', 'automaticallyGenerated', 'm3u8Filename', 'm3u8Url' ],
-        transaction
-      }) as Promise<MVideoCaptionLanguageUrl[]>
-    }
-
-    const getStoryboard = () => {
-      if (videoAP.Storyboard) return videoAP.Storyboard
-
-      return this.$get('Storyboard', { transaction }) as Promise<MStoryboard>
-    }
-
-    const [ captions, storyboard ] = await Promise.all([ getCaptions(), getStoryboard() ])
-
-    return Object.assign(this, {
-      VideoCaptions: captions,
-      Storyboard: storyboard
-    })
-  }
-
   getTruncatedDescription () {
     if (!this.description) return null
 
@@ -2207,7 +2339,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
       promises.push(removeWebVideoObjectStorage(videoFile))
     }
 
-    logger.debug(`Removing files associated to web video ${videoFile.filename}`, { videoFile, ...lTags(this.uuid) })
+    logger.debug(`Removing files associated to web video ${videoFile.filename}`, { videoFile })
 
     return Promise.all(promises)
   }
@@ -2215,13 +2347,10 @@ export class VideoModel extends SequelizeModel<VideoModel> {
   async removeAllStreamingPlaylistFiles (options: {
     playlist: MStreamingPlaylist
     deleteCaptionPlaylists?: boolean // default true
-    isRedundancy?: boolean // default false
   }) {
-    const { playlist, deleteCaptionPlaylists = true, isRedundancy = false } = options
+    const { playlist, deleteCaptionPlaylists = true } = options
 
-    const directoryPath = isRedundancy
-      ? getHLSRedundancyDirectory(this)
-      : getHLSDirectory(this)
+    const directoryPath = getHLSDirectory(this)
 
     const removeDirectory = async () => {
       try {
@@ -2240,49 +2369,42 @@ export class VideoModel extends SequelizeModel<VideoModel> {
       }
     }
 
-    if (isRedundancy) {
-      await removeDirectory()
-    } else {
-      if (deleteCaptionPlaylists) {
-        const captions = await VideoCaptionModel.listVideoCaptions(playlist.videoId)
+    if (deleteCaptionPlaylists) {
+      const captions = await VideoCaptionModel.listVideoCaptions(playlist.videoId)
 
-        // Remove playlist files associated to captions
-        for (const caption of captions) {
-          try {
-            await caption.removeCaptionPlaylist()
-            await caption.save()
-          } catch (err) {
-            logger.error(
-              `Cannot remove caption ${caption.filename} (${caption.language}) playlist files associated to video ${this.name}`,
-              { video: this, ...lTags(this.uuid) }
-            )
-          }
+      // Remove playlist files associated to captions
+      for (const caption of captions) {
+        try {
+          await caption.removeCaptionPlaylist()
+          await caption.save()
+        } catch (err) {
+          logger.error(
+            `Cannot remove caption ${caption.filename} (${caption.language}) playlist files associated to video ${this.name}`,
+            { video: this }
+          )
         }
-      }
-
-      await removeDirectory()
-
-      const playlistWithFiles = playlist as MStreamingPlaylistFilesVideo
-      playlistWithFiles.Video = this
-
-      if (!Array.isArray(playlistWithFiles.VideoFiles)) {
-        playlistWithFiles.VideoFiles = await playlistWithFiles.$get('VideoFiles')
-      }
-
-      // Remove physical files and torrents
-      await Promise.all(
-        playlistWithFiles.VideoFiles.map(file => file.removeTorrent())
-      )
-
-      if (playlist.storage === FileStorage.OBJECT_STORAGE) {
-        await removeHLSObjectStorage(this)
       }
     }
 
-    logger.debug(
-      `Removing files associated to streaming playlist of video ${this.url}`,
-      { playlist, isRedundancy, ...lTags(this.uuid) }
+    await removeDirectory()
+
+    const playlistWithFiles = playlist as MStreamingPlaylistFilesVideo
+    playlistWithFiles.Video = this
+
+    if (!Array.isArray(playlistWithFiles.VideoFiles)) {
+      playlistWithFiles.VideoFiles = await playlistWithFiles.$get('VideoFiles')
+    }
+
+    // Remove physical files and torrents
+    await Promise.all(
+      playlistWithFiles.VideoFiles.map(file => file.removeTorrent())
     )
+
+    if (playlist.storage === FileStorage.OBJECT_STORAGE) {
+      await removeHLSObjectStorage(this)
+    }
+
+    logger.debug(`Removing files associated to streaming playlist of video ${this.url}`, { playlist })
   }
 
   async removeStreamingPlaylistVideoFile (streamingPlaylist: MStreamingPlaylist, videoFile: MVideoFile) {
@@ -2298,10 +2420,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
       await removeHLSFileObjectStorageByFilename(this, resolutionFilename)
     }
 
-    logger.debug(
-      `Removing files associated to streaming playlist video file ${videoFile.filename}`,
-      { streamingPlaylist, ...lTags(this.uuid) }
-    )
+    logger.debug(`Removing files associated to streaming playlist video file ${videoFile.filename}`, { streamingPlaylist })
   }
 
   async removeStreamingPlaylistFile (streamingPlaylist: MStreamingPlaylist, filename: string) {
@@ -2312,7 +2431,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
       await removeHLSFileObjectStorageByFilename(this, filename)
     }
 
-    logger.debug(`Removing streaming playlist file ${filename}`, lTags(this.uuid))
+    logger.debug(`Removing streaming playlist file ${filename}`)
   }
 
   async removeOriginalFile (videoSource: MVideoSource) {
@@ -2325,7 +2444,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
       await removeOriginalFileObjectStorage(videoSource)
     }
 
-    logger.debug(`Removing original video file ${videoSource.keptOriginalFilename}`, lTags(this.uuid))
+    logger.debug(`Removing original video file ${videoSource.keptOriginalFilename}`)
   }
 
   // ---------------------------------------------------------------------------
@@ -2338,6 +2457,15 @@ export class VideoModel extends SequelizeModel<VideoModel> {
 
   setAsRefreshed (transaction?: Transaction) {
     return setAsUpdated({ sequelize: this.sequelize, table: 'video', id: this.id, transaction })
+  }
+
+  async bumpUpdatedAt (transaction: Transaction) {
+    this.updatedAt = await bumpUpdatedAt({
+      sequelize: this.sequelize,
+      table: 'video',
+      id: this.id,
+      transaction
+    })
   }
 
   // ---------------------------------------------------------------------------
@@ -2373,13 +2501,22 @@ export class VideoModel extends SequelizeModel<VideoModel> {
 
   // ---------------------------------------------------------------------------
 
-  async setNewState (newState: VideoStateType, isNewVideo: boolean, transaction: Transaction) {
+  async setNewStateAndPublishedAt (options: {
+    newState: VideoStateType
+    transaction: Transaction
+    keepPublishedAt?: boolean // default false
+  }) {
+    const { newState, transaction, keepPublishedAt = false } = options
+
     if (this.state === newState) throw new Error('Cannot use same state ' + newState)
 
     this.state = newState
 
-    if (this.state === VideoState.PUBLISHED && isNewVideo) {
-      this.publishedAt = new Date()
+    // A private video is published for the first time when its privacy changes (see LocalVideoUpdater)
+    if (this.state === VideoState.PUBLISHED && !this.firstPublishedAt && this.privacy !== VideoPrivacy.PRIVATE) {
+      if (!keepPublishedAt) this.publishedAt = new Date()
+
+      this.firstPublishedAt = this.publishedAt
     }
 
     await this.save({ transaction })
@@ -2392,12 +2529,7 @@ export class VideoModel extends SequelizeModel<VideoModel> {
   }
 
   getTrackerUrls () {
-    if (this.isLocal()) {
-      return [
-        WEBSERVER.URL + '/tracker/announce',
-        WEBSERVER.WS + '://' + WEBSERVER.HOSTNAME + ':' + WEBSERVER.PORT + '/tracker/socket'
-      ]
-    }
+    if (this.isLocal()) return buildLocalTrackerUrls()
 
     return this.Trackers.map(t => t.url)
   }

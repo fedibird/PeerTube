@@ -1,4 +1,12 @@
-import { LiveVideoLatencyModeType, PlayerMode, PlayerTheme, Thumbnail, VideoChapter, VideoFile } from '@peertube/peertube-models'
+import {
+  LiveVideoLatencyModeType,
+  PlayerMode,
+  PlayerTheme,
+  Thumbnail,
+  VideoChapter,
+  VideoCommercialContentType,
+  VideoFile
+} from '@peertube/peertube-models'
 import { PluginsManager } from '@root-helpers/plugins-manager'
 import { PeerTubeDockPluginOptions } from '../shared/dock/peertube-dock-plugin'
 import { PlaylistPluginOptions, VideoJSCaption, VideojsPlayer, VideoJSStoryboard } from './peertube-videojs-typings'
@@ -24,6 +32,9 @@ export type PeerTubePlayerConstructorOptions = {
   instanceName: string
 
   theaterButton: boolean
+
+  // The player is the main content of the page, so its poster is likely the LCP element
+  mainContent?: boolean
 
   authorizationHeader: () => string
 
@@ -93,6 +104,8 @@ export type PeerTubePlayerLoadOptions = {
     flags: number
     summary: string
   }
+
+  commercialContent?: VideoCommercialContentType
 
   nextVideo: {
     enabled: boolean

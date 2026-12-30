@@ -1,8 +1,9 @@
 import { CommonModule } from '@angular/common'
-import { Component, LOCALE_ID, OnInit, inject } from '@angular/core'
+import { ChangeDetectionStrategy, Component, LOCALE_ID, OnInit, inject } from '@angular/core'
 import { FormsModule } from '@angular/forms'
 import { ActivatedRoute } from '@angular/router'
 import { Notifier, PeerTubeRouterService, ServerService } from '@app/core'
+import { getDateLocale } from '@app/helpers'
 import { GlobalIconComponent } from '@app/shared/shared-icons/global-icon.component'
 import { NumberFormatterPipe } from '@app/shared/shared-main/common/number-formatter.pipe'
 import { LiveVideoService } from '@app/shared/shared-video-live/live-video.service'
@@ -17,11 +18,11 @@ import {
   VideoStatsTimeserieMetric,
   VideoStatsUserAgent
 } from '@peertube/peertube-models'
+import { SelectOptionsItem } from '@pt-types'
 import { ChartConfiguration, ChartData, defaults as ChartJSDefaults, ChartOptions, PluginOptionsByType, Scale, TooltipItem } from 'chart.js'
 import zoomPlugin from 'chartjs-plugin-zoom'
 import { ChartModule } from 'primeng/chart'
 import { Observable, of } from 'rxjs'
-import { SelectOptionsItem } from '@pt-types'
 import { SelectOptionsComponent } from '../../../shared/shared-forms/select/select-options.component'
 import { ButtonComponent } from '../../../shared/shared-main/buttons/button.component'
 import { HelpComponent } from '../../../shared/shared-main/buttons/help.component'
@@ -75,6 +76,7 @@ ChartJSDefaults.color = getComputedStyle(document.documentElement).getPropertyVa
     './video-stats.component.scss'
   ],
   providers: [ NumberFormatterPipe ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     CommonModule,
     HelpComponent,
@@ -233,7 +235,8 @@ export class VideoStatsComponent implements OnInit {
 
   resetZoom () {
     this.peertubeRouter.silentNavigate([], {})
-    this.removeAndResetCustomDateFilter()
+    this.removeCustomDateFilter()
+    this.currentDateFilter = 'all'
   }
 
   hasZoom () {
@@ -249,6 +252,8 @@ export class VideoStatsComponent implements OnInit {
   }
 
   onDateFilterChange () {
+    this.removeCustomDateFilter()
+
     if (this.currentDateFilter === 'all') {
       return this.resetZoom()
     }
@@ -303,6 +308,8 @@ export class VideoStatsComponent implements OnInit {
   }
 
   private loadVODDateFilters () {
+    this.addQuickDateFilters()
+
     this.liveService.findLiveSessionFromVOD(this.videoEdit.getVideoAttributes().id)
       .subscribe({
         next: session => {
@@ -315,6 +322,26 @@ export class VideoStatsComponent implements OnInit {
           this.notifier.handleError(err)
         }
       })
+  }
+
+  private addQuickDateFilters () {
+    const now = new Date()
+    const publishedAt = this.videoEdit.getVideoAttributes().publishedAt
+
+    const addFilter = (label: string, hoursAgo: number) => {
+      const start = new Date(now.getTime() - hoursAgo * 60 * 60 * 1000)
+
+      if (publishedAt && start < publishedAt) return
+
+      this.dateFilters = this.dateFilters.concat([ {
+        id: start.toISOString() + '|' + now.toISOString(),
+        label
+      } ])
+    }
+
+    addFilter($localize`Last 24 hours`, 24)
+    addFilter($localize`Last 7 days`, 24 * 7)
+    addFilter($localize`Last 30 days`, 24 * 30)
   }
 
   private buildLiveFilter (session: LiveVideoSession) {
@@ -339,61 +366,61 @@ export class VideoStatsComponent implements OnInit {
     this.currentDateFilter = 'custom'
   }
 
-  private removeAndResetCustomDateFilter () {
+  private removeCustomDateFilter () {
     this.dateFilters = this.dateFilters.filter(d => d.id !== 'custom')
-
-    this.currentDateFilter = 'all'
   }
 
   private buildOverallStatCard (overallStats: VideoStatsOverall) {
+    const countViewAfterSeconds = Math.round(this.serverService.getHTMLConfig().views.videos.countViewAfter / 1000)
+
     this.globalStatsCards = [
       {
-        label: $localize`Views`,
+        label: $localize`VIEWS`,
         value: this.numberFormatter.transform(this.videoEdit.getVideoAttributes().views),
-        help: $localize`A view means that someone watched the video for several seconds (10 seconds by default)`
+        help: $localize`A view means that someone watched the video for at least ${countViewAfterSeconds}:seconds: seconds`
       },
       {
-        label: $localize`Downloads`,
+        label: $localize`DOWNLOADS`,
         value: this.numberFormatter.transform(this.videoEdit.getVideoAttributes().downloads)
       },
       {
-        label: $localize`Likes`,
+        label: $localize`LIKES`,
         value: this.numberFormatter.transform(this.videoEdit.getVideoAttributes().likes)
       }
     ]
 
     this.overallStatCards = [
       {
-        label: $localize`Average watch time`,
+        label: $localize`AVERAGE WATCH TIME`,
         value: secondsToTime({ seconds: overallStats.averageWatchTime, format: 'locale-string' })
       },
       {
-        label: $localize`Total watch time`,
+        label: $localize`TOTAL WATCH TIME`,
         value: secondsToTime({ seconds: overallStats.totalWatchTime, format: 'locale-string' })
       },
       {
-        label: $localize`Peak viewers`,
+        label: $localize`PEAK VIEWERS`,
         value: this.numberFormatter.transform(overallStats.viewersPeak),
         moreInfo: overallStats.viewersPeak !== 0
           ? $localize`at ${this.toMediumDate(new Date(overallStats.viewersPeakDate))}`
           : undefined
       },
       {
-        label: $localize`Unique viewers`,
+        label: $localize`UNIQUE VIEWERS`,
         value: this.numberFormatter.transform(overallStats.totalViewers)
       }
     ]
 
     if (overallStats.countries.length !== 0) {
       this.overallStatCards.push({
-        label: $localize`Countries`,
+        label: $localize`COUNTRIES`,
         value: this.numberFormatter.transform(overallStats.countries.length)
       })
     }
 
     if (overallStats.subdivisions.length !== 0) {
       this.overallStatCards.push({
-        label: $localize`Regions`,
+        label: $localize`REGIONS`,
         value: this.numberFormatter.transform(overallStats.subdivisions.length)
       })
     }
@@ -471,6 +498,11 @@ export class VideoStatsComponent implements OnInit {
 
         responsive: true,
 
+        // Avoid cropping the top of the y axis if max is specified: https://github.com/chartjs/Chart.js/issues/9372
+        clip: this.activeGraphId === 'retention'
+          ? false
+          : undefined,
+
         scales: {
           x: {
             ticks: {
@@ -483,6 +515,10 @@ export class VideoStatsComponent implements OnInit {
                   scale: this
                 })
               }
+            },
+
+            grid: {
+              display: false
             }
           },
 
@@ -497,6 +533,10 @@ export class VideoStatsComponent implements OnInit {
               callback: function (value) {
                 return self.formatYTick({ graphId, value, scale: this })
               }
+            },
+
+            grid: {
+              color: getComputedStyle(document.documentElement).getPropertyValue('--bg-secondary-350')
             }
           }
         },
@@ -541,6 +581,7 @@ export class VideoStatsComponent implements OnInit {
         datasets: [
           {
             data,
+            tension: 0.2,
             borderColor: this.buildChartColor()
           }
         ]
@@ -600,6 +641,7 @@ export class VideoStatsComponent implements OnInit {
         datasets: [
           {
             data,
+            tension: 0.2,
             borderColor: this.buildChartColor()
           }
         ]
@@ -684,6 +726,8 @@ export class VideoStatsComponent implements OnInit {
     return getComputedStyle(document.documentElement).getPropertyValue('--border-primary')
   }
 
+  // False positive
+  // eslint-disable-next-line @typescript-eslint/no-unused-private-class-members
   private formatXTick (options: {
     graphId: ActiveGraphId
     value: number | string
@@ -701,18 +745,18 @@ export class VideoStatsComponent implements OnInit {
     const date = new Date(label)
 
     if (data.groupInterval.match(/ months?$/)) {
-      return date.toLocaleDateString([], { year: '2-digit', month: 'numeric' })
+      return date.toLocaleDateString(getDateLocale(this.localeId), { year: '2-digit', month: 'numeric' })
     }
 
     if (data.groupInterval.match(/ days?$/)) {
-      return date.toLocaleDateString([], { month: 'numeric', day: 'numeric' })
+      return date.toLocaleDateString(getDateLocale(this.localeId), { month: 'numeric', day: 'numeric' })
     }
 
     if (data.groupInterval.match(/ hours?$/)) {
-      return date.toLocaleTimeString([], { month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' })
+      return date.toLocaleTimeString(getDateLocale(this.localeId), { month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' })
     }
 
-    return date.toLocaleTimeString([], { hour: 'numeric', minute: 'numeric' })
+    return date.toLocaleTimeString(getDateLocale(this.localeId), { hour: 'numeric', minute: 'numeric' })
   }
 
   private formatYTick (options: {
@@ -771,7 +815,7 @@ export class VideoStatsComponent implements OnInit {
   }
 
   private toMediumDate (d: Date) {
-    return new Date(d).toLocaleString(this.localeId, {
+    return new Date(d).toLocaleString(getDateLocale(this.localeId), {
       day: 'numeric',
       month: 'short',
       year: 'numeric',

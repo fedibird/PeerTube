@@ -1,11 +1,11 @@
 import { CommonModule, NgTemplateOutlet } from '@angular/common'
-import { Component, OnInit, inject } from '@angular/core'
+import { ChangeDetectionStrategy, Component, OnInit, inject } from '@angular/core'
 import { FormsModule, ReactiveFormsModule } from '@angular/forms'
 import { Router, RouterLink } from '@angular/router'
-import { AuthService, Notifier, ScreenService, ServerService } from '@app/core'
+import { AuthService, Notifier, PasswordConfirmationService, ScreenService, ServerService } from '@app/core'
+import { REQUIRED_EMAIL_VALIDATOR } from '@app/shared/form-validators/common-validators'
 import {
   USER_CHANNEL_NAME_VALIDATOR,
-  USER_EMAIL_VALIDATOR,
   USER_ROLE_VALIDATOR,
   USER_USERNAME_VALIDATOR,
   USER_VIDEO_QUOTA_DAILY_VALIDATOR,
@@ -32,6 +32,7 @@ import { UserPasswordComponent } from './user-password.component'
   selector: 'my-user-create',
   templateUrl: './user-edit.component.html',
   styleUrls: [ './user-edit.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     RouterLink,
     CommonModule,
@@ -57,6 +58,7 @@ export class UserCreateComponent extends UserEdit implements OnInit {
   protected auth = inject(AuthService)
   private router = inject(Router)
   private notifier = inject(Notifier)
+  private passwordConfirmation = inject(PasswordConfirmationService)
   private userAdminService = inject(UserAdminService)
 
   error: string
@@ -81,7 +83,7 @@ export class UserCreateComponent extends UserEdit implements OnInit {
     this.buildForm({
       username: USER_USERNAME_VALIDATOR,
       channelName: USER_CHANNEL_NAME_VALIDATOR,
-      email: USER_EMAIL_VALIDATOR,
+      email: REQUIRED_EMAIL_VALIDATOR,
 
       password: this.isPasswordOptional()
         ? getUserNewPasswordOptionalValidator(passwordConstraints.minLength, passwordConstraints.maxLength)
@@ -97,7 +99,7 @@ export class UserCreateComponent extends UserEdit implements OnInit {
   formValidated () {
     this.error = undefined
 
-    const userCreate: UserCreate = this.form.value
+    const userCreate: UserCreate = { ...this.form.value }
 
     userCreate.adminFlags = this.buildAdminFlags(this.form.value)
 
@@ -105,17 +107,21 @@ export class UserCreateComponent extends UserEdit implements OnInit {
     userCreate.videoQuota = parseInt(this.form.value['videoQuota'], 10)
     userCreate.videoQuotaDaily = parseInt(this.form.value['videoQuotaDaily'], 10)
 
-    this.userAdminService.addUser(userCreate)
-      .subscribe({
-        next: () => {
-          this.notifier.success($localize`User ${userCreate.username} created.`)
-          this.router.navigate([ '/admin/overview/users/list' ])
-        },
+    this.passwordConfirmation.runWithPassword({
+      title: $localize`Create an administrator`,
+      message: $localize`Administrators can install plugins, that execute any code on your platform.`,
+      required: parseInt(this.form.value['role'], 10) === UserRole.ADMINISTRATOR,
+      request: currentPassword => this.userAdminService.addUser({ ...userCreate, currentPassword })
+    }).subscribe({
+      next: () => {
+        this.notifier.success($localize`User ${userCreate.username} created.`)
+        this.router.navigate([ '/admin/overview/users/list' ])
+      },
 
-        error: err => {
-          this.error = err.message
-        }
-      })
+      error: err => {
+        this.error = this.passwordConfirmation.buildErrorMessage(err)
+      }
+    })
   }
 
   isCreation () {

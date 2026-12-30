@@ -1,14 +1,16 @@
-import express from 'express'
-import { logger } from '@server/helpers/logger.js'
+import { abusePredefinedReasonsMap, uniqify } from '@peertube/peertube-core-utils'
+import { AbuseCreate, AbuseState, HttpStatusCode, UserRight } from '@peertube/peertube-models'
+import { createLogger } from '@server/helpers/logger.js'
+import { auditLog, buildAbuseAuditEntity, buildAbuseMessageAuditEntity, getAuditActorFromRes } from '@server/lib/audit-log/index.js'
+import { CONFIG } from '@server/initializers/config.js'
 import { createAccountAbuse, createVideoAbuse, createVideoCommentAbuse } from '@server/lib/moderation.js'
 import { Notifier } from '@server/lib/notifier/index.js'
 import { AbuseMessageModel } from '@server/models/abuse/abuse-message.js'
 import { AbuseModel } from '@server/models/abuse/abuse.js'
 import { getServerActor } from '@server/models/application/application.js'
-import { abusePredefinedReasonsMap } from '@peertube/peertube-core-utils'
-import { AbuseCreate, AbuseState, HttpStatusCode, UserRight } from '@peertube/peertube-models'
+import express from 'express'
 import { getFormattedObjects } from '../../helpers/utils.js'
-import { sequelizeTypescript } from '../../initializers/database.js'
+import { runTransaction } from '../../helpers/database-utils.js'
 import {
   abuseGetValidator,
   abuseListForAdminsValidator,
@@ -20,6 +22,7 @@ import {
   asyncMiddleware,
   asyncRetryTransactionMiddleware,
   authenticate,
+  buildRateLimiter,
   checkAbuseValidForMessagesValidator,
   deleteAbuseMessageValidator,
   ensureUserHasRight,
@@ -31,9 +34,21 @@ import {
 } from '../../middlewares/index.js'
 import { AccountModel } from '../../models/account/account.js'
 
+const logger = createLogger()
+
 const abuseRouter = express.Router()
 
 abuseRouter.use(apiRateLimiter)
+
+// Each accepted report notifies every moderator (in-app + email) and can federate a Flag activity
+// So also limit reports per user
+const reportAbuseRateLimiter = buildRateLimiter({
+  enabled: CONFIG.RATES_LIMIT.REPORT_ABUSE.ENABLED,
+  name: 'report-abuse',
+  windowMs: CONFIG.RATES_LIMIT.REPORT_ABUSE.WINDOW_MS,
+  max: CONFIG.RATES_LIMIT.REPORT_ABUSE.MAX,
+  perUserKey: true
+})
 
 abuseRouter.get(
   '/',
@@ -54,7 +69,13 @@ abuseRouter.put(
   asyncMiddleware(abuseUpdateValidator),
   asyncRetryTransactionMiddleware(updateAbuse)
 )
-abuseRouter.post('/', authenticate, asyncMiddleware(abuseReportValidator), asyncRetryTransactionMiddleware(reportAbuse))
+abuseRouter.post(
+  '/',
+  authenticate,
+  reportAbuseRateLimiter,
+  asyncMiddleware(abuseReportValidator),
+  asyncRetryTransactionMiddleware(reportAbuse)
+)
 abuseRouter.delete(
   '/:id',
   authenticate,
@@ -129,6 +150,8 @@ async function updateAbuse (req: express.Request, res: express.Response) {
   const abuse = res.locals.abuse
   let stateUpdated = false
 
+  const oldAbuseAuditEntity = await auditLog.snapshot(async () => buildAbuseAuditEntity(await AbuseModel.loadFull(abuse.id)))
+
   if (req.body.moderationComment !== undefined) abuse.moderationComment = req.body.moderationComment
 
   if (req.body.state !== undefined) {
@@ -140,9 +163,11 @@ async function updateAbuse (req: express.Request, res: express.Response) {
     stateUpdated = true
   }
 
-  await sequelizeTypescript.transaction(t => {
+  await runTransaction(t => {
     return abuse.save({ transaction: t })
   })
+
+  auditLog.update(getAuditActorFromRes(res), async () => buildAbuseAuditEntity(await AbuseModel.loadFull(abuse.id)), oldAbuseAuditEntity)
 
   if (stateUpdated === true) {
     AbuseModel.loadFull(abuse.id)
@@ -157,10 +182,13 @@ async function updateAbuse (req: express.Request, res: express.Response) {
 
 async function deleteAbuse (req: express.Request, res: express.Response) {
   const abuse = res.locals.abuse
+  const abuseAuditEntity = await auditLog.snapshot(async () => buildAbuseAuditEntity(await AbuseModel.loadFull(abuse.id)))
 
-  await sequelizeTypescript.transaction(t => {
+  await runTransaction(t => {
     return abuse.destroy({ transaction: t })
   })
+
+  auditLog.delete(getAuditActorFromRes(res), abuseAuditEntity)
 
   // Do not send the delete to other instances, we delete OUR copy of this abuse
 
@@ -174,13 +202,15 @@ async function reportAbuse (req: express.Request, res: express.Response) {
 
   const body: AbuseCreate = req.body
 
-  const { id } = await sequelizeTypescript.transaction(async t => {
+  const { id } = await runTransaction(async t => {
     const user = res.locals.oauth.token.User
     // Don't send abuse notification if reporter is an admin/moderator
     const skipNotification = user.hasRight(UserRight.MANAGE_ABUSES)
 
     const reporterAccount = await AccountModel.load(user.Account.id, t)
-    const predefinedReasons = body.predefinedReasons?.map(r => abusePredefinedReasonsMap[r])
+    const predefinedReasons = body.predefinedReasons
+      ? uniqify(body.predefinedReasons).map(r => abusePredefinedReasonsMap[r])
+      : undefined
 
     const baseAbuse = {
       reporterAccountId: reporterAccount.id,
@@ -244,6 +274,8 @@ async function addAbuseMessage (req: express.Request, res: express.Response) {
     abuseId: abuse.id
   })
 
+  auditLog.create(getAuditActorFromRes(res), () => buildAbuseMessageAuditEntity(abuseMessage))
+
   // If a moderator created an abuse message, we consider it as processed
   if (byModerator && !abuse.processedAt) {
     abuse.processedAt = new Date()
@@ -264,9 +296,11 @@ async function addAbuseMessage (req: express.Request, res: express.Response) {
 async function deleteAbuseMessage (req: express.Request, res: express.Response) {
   const abuseMessage = res.locals.abuseMessage
 
-  await sequelizeTypescript.transaction(t => {
+  await runTransaction(t => {
     return abuseMessage.destroy({ transaction: t })
   })
+
+  auditLog.delete(getAuditActorFromRes(res), () => buildAbuseMessageAuditEntity(abuseMessage))
 
   return res.status(HttpStatusCode.NO_CONTENT_204).end()
 }

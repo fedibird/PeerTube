@@ -3,19 +3,19 @@
  * Chocobozzz
  * Rigel Kent
  * Hồ Nhất Duy
- * T.S
  * Jeff Huang
+ * T.S
  * Milo Ivir
  * DignifiedSilence
  * Александр
  * josé m
  * fran secs
- * Ihor Hordiichuk
- * Filip Bengtsson
- * kontrollanten
- * Payman Moghadam
- * Berto Te
  * Leif-Jöran Olsson
+ * Payman Moghadam
+ * Ihor Hordiichuk
+ * kontrollanten
+ * Filip Bengtsson
+ * Berto Te
  * Simon Brosdetzko
  * Jiri Podhorecky
  * Phongpanot
@@ -23,18 +23,24 @@
  * Tibbe Debats
  * GunChleoc
  * Hannes Ylä-Jääski
+ * Besnik Bleta
+ * Lefteris T.
  * hecko
  * Laurent Ettouati
  * kimsible
- * Besnik Bleta
  * Zet
  * Ewout van Mansom
- * Aitor Salaberria
- * Clemens Schielicke
+ * Ricardo Simões
+ * Fanch Le Roux
  * Jiří Podhorecký
- * Luca Calcaterra
- * Racida S
+ * Aitor Salaberria
+ * Queralt Cunill Farrés
  * Oliwier Jaszczyszyn
+ * Clemens Schielicke
+ * Luca Calcaterra
+ * dxuser514
+ * Racida S
+ * Aarón Guillén
  * Balázs Meskó
  * Blood Axe
  * Marcin Mikołajczak
@@ -43,53 +49,55 @@
  * Eivind Ødegård
  * Tirifto
  * Kim
- * Vodoyo Kamal
  * Wuzzy
+ * Fjuro
+ * Vodoyo Kamal
  * 偶尔来巡山
  * ButterflyOfFire
  * Armin
  * Fontan 030
- * Fjuro
  * Mohamad Reza
  * Ettore Atalan
  * Quentin PAGÈS
+ * Free coss
  * Kimsible
  * Felix Ableitner
  * Frank Sträter
- * Free coss
- * dxuser514
  * Andrea Gavioli
- * Mürteza MERT
- * Ricardo Simões
- * Gérald Niel
- * Duy
  * Eric Guichaoua
+ * Mürteza MERT
+ * Gérald Niel
+ * alex gabilondo
+ * Duy
+ * Ghost of Sparta
+ * Manuel Viens
  * Renne Rocha
+ * Sergej Jaskiewicz
  * Slimane Selyan AMIRI
  * Booteille
  * Dingzhong Chen
  * Filip Hanes
  * Julien Maulny
- * Manuel Viens
  * Mark Van den Borre
- * alex gabilondo
  * x
  * Ignacio Carrera González
  * Jorropo
  * Josh Morel
- * Aarón Guillén
  * BO41
- * Ghost of Sparta
  * Marc Strange
  * vachan
  * AP
+ * Eder Etxebarria
  * Elegant Codes
  * Florian CUNY
  * Francesc
+ * fschaupp
  * mando laress
  * Ľubomír Šima
  * Артём Котлубай
+ * Goudarz Jafari
  * Ricardo Biloti
+ * mpeter
  * 0que
  * Cedric F
  * Florent
@@ -98,55 +106,63 @@
  * Ch
  * J. Lavoie
  * Luc Didry
+ * Thomas Citharel
  * YILDIRIM YAPRAK
  * Yuri
  * barzofarev2
  * jan Seli
  * 李奕寯
  * Erik Guldberg
- * Goudarz Jafari
  * Kempelen
  * Kerim Demirkaynak
  * Martin Hoefler
  * Porrumentzio
  * Poslovitch
  * Xabi
+ * Yaron Shahrabani
  * buoyantair
  * Adrià Martín
  * Alexander Ivanov
  * Balázs Úr
  * Echo Kilo
+ * Framasoft Weblate user 1402
  * Jan Keromnes
+ * Kachel Kaiser
+ * Lio Novelli
  * NorbiPeti
  * Siourdakis Thanos
- * Thomas Citharel
+ * Voxel
+ * Weka Kamakule
  * knuxify
  * tray
  * Agron Selimaj
  * Attila F
  * Caroline Chuong
+ * Cirnos
  * David Soh
  * Diazepan Medina
+ * Francisco Molinero
  * Jason Zhou
  * Loukas Stamellos
  * Ms Kimsible
  * Paolo Mauri
  * Sergey Zigachev
  * Txopi
+ * baptiste-bcn
  * Benjamin Bouvier
  * Cavernosa
- * Cirnos
  * Joe Bill
  * Julien
  * Jure Repinc
- * Kachel Kaiser
  * Kemal Oktay Aktoğan
  * Lucas Declercq
+ * Miguel A. Bouzada Fdz.
  * Ryan He
  * Sirxy
  * Viorel-Cătălin Răpițeanu
  * matograine
  * Ahmed ABERWAG
+ * B
  * Daniel Santos
  * David Libeau
  * Ewald Arnold
@@ -156,9 +172,11 @@
  * Lety Does Stuff
  * Nassim Bounouas
  * Rafael Fontenelle
+ * Sourav Sarkar
  * Thomas Kuntz
  * Tzafrir Cohen
  * Vri
+ * camegone
  * jinsoo
  * miro
  * nexi
@@ -169,17 +187,18 @@
  * Anne-Gaelle Moulun
  * Arman
  * Asier Iturralde Sarasola
- * B
  * BRAINS YUM
  * Belkacem Mohammed
  * Bob Oob
  * Côme 744
  * Dimitri Gilbert
+ * ErikDK
  * Flavio F. M
  * Frank Chang
  * Green-Star
  * I_Automne
  * Ilia
+ * JNezbeda
  * Leonora
  * Marek Ľach
  * Micah Elizabeth Scott
@@ -193,6 +212,7 @@
  * William Lahti
  * Wirebrass
  * Yury Bulka
+ * Zoe
  * boris joeson
  * frankstrater
  * mater
@@ -206,8 +226,8 @@
  * Benjamin Seitz
  * Cokelat8
  * DontUseGithub
- * Eder Etxebarria
  * Farooq Karimi Zadeh
+ * Franciszek Pilch
  * Frederic Bezies
  * Gianantonio Pini
  * Iñigo
@@ -230,6 +250,7 @@
  * Okhin
  * Osama
  * Pierre-Alain TORET
+ * Pro Decentralization
  * Serge Victor
  * Théo Le Calvar
  * Ugaitz
@@ -240,6 +261,7 @@
  * clementbrizard
  * gohoso9454
  * helabasa
+ * josé m.
  * kaiyou
  * max
  * roberto marcolin
@@ -256,12 +278,14 @@
  * Asr128
  * Aurélien Bertron
  * Axel Viala
+ * Carlos LECHAT
  * Casper Ruttten
  * Charles-Edouard Gervais
  * Danail Emandiev
  * Daniele Garau
  * Dep Pranata
  * Dirk Kelly
+ * E
  * Ehsan Gholami
  * Elga Ahmad Prayoga
  * Girish Ramakrishnan
@@ -283,10 +307,12 @@
  * Lukas Winkler
  * M Z
  * Manuela Silva
+ * Marc
  * Marian
  * Marius Monnier
  * Morpheus Tao
  * Mélanie Chauvel
+ * Nairolf
  * Natsuki Tsukishiro
  * Nico198X
  * Pedro
@@ -302,15 +328,19 @@
  * Waazdakka
  * Winfried Hyronimus
  * Wu Wei
+ * Yang
  * Yohan Boniface
  * am97
  * anotheranonymoususer
+ * austin
  * dada
  * frankdelange
  * h3n3
  * iapellaniz
  * jonathanraes
+ * lawrence3699
  * legiorange
+ * m-altaifi
  * numéro6
  * saleh oukiki
  * Àngel Pérez Beroy
@@ -320,9 +350,11 @@
  * Al-Hassan Abdel-Raouf
  * Alberto
  * Alecks Gates
+ * Altaifi
  * Amos Tamam
  * Andrea Monaco
  * Andrew Morgan
+ * André Granzow
  * Andy Khit
  * Antimidia
  * Antonio Pandza
@@ -331,6 +363,7 @@
  * Aurélien Béranger
  * Average Dude
  * BGR2
+ * Bau Baus
  * BitTube
  * Bojidar Marinov
  * Boo
@@ -339,13 +372,14 @@
  * Charlie Lambda
  * Daniel Renth
  * Dashie
+ * David Larochette
  * David Luís Pereira Pires
  * David Marzal
  * Denis Dupont
  * Doug Luce
+ * EmilienLDN
  * Emv
  * EndoGai
- * ErikDK
  * Fatih Özsoy
  * FediverseTV
  * Florent Fayolle
@@ -360,6 +394,7 @@
  * Hugo Peixoto
  * HybridGlucose
  * J C Worm
+ * JC François
  * Jakob Meier
  * Jan Ainali
  * Jan Hartig
@@ -371,6 +406,8 @@
  * Judah Hansen
  * Julien Lemaire
  * Julien Rabier
+ * Kent Anderson
+ * Luc Novalès
  * Lucas Teixeira
  * Mamiako Pavel
  * Marsalis Weatherspoon
@@ -389,6 +426,7 @@
  * Qontinuum
  * Quentin
  * ROBERT MCDOWELL
+ * Racida S.
  * Ronan
  * SerCom_KC
  * Skid
@@ -403,14 +441,17 @@
  * Toso Malero
  * Tsuki
  * Túlio Simões Martins Padilha
+ * VERGER--DOUCY BRICE
  * Valvin
+ * Weblate
  * XblateX
- * Yaron Shahrabani
  * YiDai
  * Yogesh K S
  * ahmadsharifian
+ * amlor
  * bopol
  * brucekomike
+ * cinereal
  * darek
  * dingycle
  * framail
@@ -426,9 +467,11 @@
  * q_h
  * qwerty
  * taziden
+ * tilllt
  * vancha march
  * victor héry
  * 3risian
+ * @bpNjDvJU9xuGnG@esEW
  * A.D.R.S
  * Acid Chicken (硫酸鶏)
  * Adam Adamsky
@@ -443,16 +486,17 @@
  * Aleksandr Sokolov
  * Alessandro Molina
  * Alexander F. Rødseth
+ * Alexander peczon
  * Alexey Cluster
  * Ali Alim
  * Alperen Abak
  * Alvar C.H. Freude
+ * Amal Graafstra
  * Aman Sharma
  * Ambrine
  * Anatoly
  * Anatoly Bogomolov
  * Andrews Góes Santos
- * André Granzow
  * Ankit lal
  * Anna Filina
  * Antoine Millet
@@ -461,16 +505,19 @@
  * Armando Lüscher
  * Artem Prosvetov
  * Arthur Lutz
+ * Asyncnomi
  * Austin Heap
  * Autom
  * Ben Abbott
  * Ben Lubar
  * Benjamin EWFT
  * Benoît Piédallu
+ * Bolaji Ayodeji
  * Brad Johnson
  * Cadence Ember
  * Cale
  * Carlos García Gutiérrez
+ * Charles Fache
  * Charles de Lacombe
  * Christoph Geschwind
  * Chronos
@@ -478,21 +525,25 @@
  * Clifford Garwood II
  * Clément Brizard
  * Codimp
+ * Cristian
  * Cédric Bahirwe
  * DLP
  * Daniel Dutra
+ * Daniel Ramos
  * Daniel Viñar Ulriksen
  * David Baumgold
  * David Dobryakov
  * DeeJayBro
  * DeepL
+ * Defendi
  * Deval
  * Dimitri DI GUSTO
  * Dimitrios Glentadakis
  * Durgaraj Karki
- * E
  * Edouard SCHWEISGUTH
  * Edwin Alberto Amado Baron
+ * Egon
+ * Emilien LEDUN
  * Emmanuel Pret
  * Enfong Cao
  * Eric Brehault
@@ -522,7 +573,9 @@
  * Hozan Şahin
  * Hydrolien
  * ICabaleiro
+ * Ignas
  * Iker Garaialde
+ * Immae
  * Ismaël Bouya
  * Ivan Ip
  * Iván Cabaleiro
@@ -538,6 +591,7 @@
  * Jarosław Maciejewski
  * Jaz Dina
  * Jeena
+ * Jeffrey Cheung
  * Jessica Fairchild
  * Jeston Tan
  * Jinn Koriech
@@ -554,7 +608,8 @@
  * Julien Le Bras
  * Juraj Liso
  * JustAnotherArchivist
- * Kent Anderson
+ * Kahina
+ * Kepi
  * Kevin Cope
  * Kevin Pliester
  * Khyvodul
@@ -562,6 +617,8 @@
  * Kody
  * Konstantinos Agiannis
  * Kyâne Pichou
+ * Lachlan Stevens
+ * Lars Lipinski
  * Leo Mouyna
  * Lesterpig
  * Levi Bard
@@ -589,6 +646,7 @@
  * Mathieu Brunot
  * Matthias Frey
  * Matthieu De Beule
+ * Matyáš Bartošek
  * Max Rosenfors
  * Michael Koppmann
  * Michael Williams
@@ -600,9 +658,12 @@
  * Milo van der Linden
  * Moby Mikes 💻
  * MrGiga
+ * Mradul Pal
+ * Muhammad Anas Khalid
  * Mélanie Pin
  * Nataly Rocha
  * Nathanaël J
+ * Nele
  * Net
  * Nicolas Fortin
  * Niklas Reimer
@@ -611,6 +672,7 @@
  * Nuño Sempere
  * Olivier Jolly
  * Pablo Joubert
+ * Packingdustry
  * Paul FLORENCE
  * Paul V
  * Pavel 7 Tomsk
@@ -643,6 +705,7 @@
  * Sankar
  * SansPseudoFix
  * Sarah Lewis
+ * Scott Ruona
  * Scott Starkey
  * Sebastian Paweł Wolski
  * Seth Falco
@@ -651,6 +714,7 @@
  * Simon Gilliot
  * Simounet
  * Snue
+ * Soisik Froger
  * Stefan Schüller
  * Steffen
  * Steffen Möller
@@ -661,6 +725,7 @@
  * TA
  * Tanguy BERNARD
  * Thavarasa Prasanth
+ * TheRealOnyx
  * Theodore R. Smith
  * Thomas
  * Timo Gurr
@@ -674,9 +739,10 @@
  * Varik Valefor
  * Vegard Fjeldberg
  * VeryREAL
+ * Viacheslav Komarov
  * Vik
  * Vincent Stakenburg
- * Weblate
+ * Viny Brun Kriesang
  * WhiredPlanck
  * William Cliff
  * WingsLikeEagles
@@ -695,14 +761,18 @@
  * aloxe
  * anmol26s
  * april
+ * artlog
  * augier
+ * ayoub
  * big gamer
  * bikepunk
  * bsky
  * ceasermikes002
  * chagai95
+ * chaoliang yan
  * ctlaltdefeat
  * decentral1se
+ * devteam@cappital.co
  * djblu2003dk-tech
  * eduard pintilie
  * framabr
@@ -712,7 +782,7 @@
  * jameskimmel
  * jinubook
  * jomo
- * josé m.
+ * kahinalrk
  * kiro-dev28
  * kukhariev
  * lambdacastix
@@ -730,6 +800,7 @@
  * mira.bat
  * mj-saunders
  * morteza
+ * nicfab
  * no
  * norrist
  * nxjoseph
@@ -738,6 +809,7 @@
  * paulienm
  * peppe namir
  * philippe lhardy
+ * pierre durand
  * pitchum
  * potedeo
  * rdxuan
@@ -752,14 +824,15 @@
  * sn0wygecko
  * soonsouth
  * spirillen
+ * tct123
  * thecashewtrader
- * tilllt
  * tmpod
  * tomamplius
  * toobad
  * treac1e
  * tuxayo
  * ukuk
+ * valeron90
  * victor-long
  * xcffl
  * zacharystenger

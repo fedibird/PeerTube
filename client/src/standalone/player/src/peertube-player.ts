@@ -1,14 +1,16 @@
 import { buildVideoLink, decorateVideoLink, findAppropriateThumbnail, isDefaultLocale, pick } from '@peertube/peertube-core-utils'
-import { Thumbnail } from '@peertube/peertube-models'
+import { Thumbnail, VideoCommercialContent } from '@peertube/peertube-models'
 import { logger } from '@root-helpers/logger'
 import { PluginsManager } from '@root-helpers/plugins-manager'
 import { TranslationsManager } from '@root-helpers/translations-manager'
 import { copyToClipboard } from '@root-helpers/utils'
 import { buildVideoOrPlaylistEmbed } from '@root-helpers/video'
-import { isMobile } from '@root-helpers/web-browser'
+import { hasUserActivation, isMobile } from '@root-helpers/web-browser'
 import videojs from 'video.js'
 import { saveAverageBandwidth } from './peertube-player-local-storage'
 import './shared/bezels/bezels-plugin'
+import './shared/commercial-content/peertube-commercial-content-info-component'
+import './shared/commercial-content/peertube-commercial-content-plugin'
 import './shared/context-menu'
 import './shared/control-bar/caption-toggle-button'
 import './shared/control-bar/chapters-plugin'
@@ -30,14 +32,12 @@ import './shared/nsfw/peertube-nsfw-plugin'
 import './shared/p2p-media-loader/hls-plugin'
 import './shared/p2p-media-loader/p2p-media-loader-plugin'
 import './shared/peertube/peertube-plugin'
-import './shared/video-filter/video-flip-horizontally-plugin'
 import { ControlBarOptionsBuilder, HLSOptionsBuilder, WebVideoOptionsBuilder } from './shared/player-options-builder'
 import './shared/playlist/playlist-plugin'
 import './shared/resolutions/peertube-resolutions-plugin'
 import './shared/settings/menu-focus-fixed'
 import './shared/settings/resolution-menu-button'
 import './shared/settings/resolution-menu-item'
-import './shared/video-filter/video-filter-menu-button'
 import './shared/settings/settings-dialog'
 import './shared/settings/settings-menu-button'
 import './shared/settings/settings-menu-item'
@@ -45,8 +45,11 @@ import './shared/settings/settings-panel'
 import './shared/settings/settings-panel-child'
 import './shared/stats/stats-card'
 import './shared/stats/stats-plugin'
+import './shared/top-bar/peertube-top-bar-component'
 import './shared/upnext/end-card'
 import './shared/upnext/upnext-plugin'
+import './shared/video-filter/video-filter-menu-button'
+import './shared/video-filter/video-flip-horizontally-plugin'
 import './shared/web-video/web-video-plugin'
 import {
   PeerTubePlayerConstructorOptions,
@@ -215,7 +218,8 @@ export class PeerTubePlayer {
         'p2pEnabled',
         'liveOptions',
         'hls',
-        'duration'
+        'duration',
+        'videoUUID'
       ])
     })
 
@@ -289,6 +293,7 @@ export class PeerTubePlayer {
     if (this.player.usingPlugin('storyboard')) this.player.storyboard().dispose()
     if (this.player.usingPlugin('chapters')) this.player.chapters().dispose()
     if (this.player.usingPlugin('peertubeNSFW')) this.player.peertubeNSFW().dispose()
+    if (this.player.usingPlugin('peertubeCommercialContent')) this.player.peertubeCommercialContent().dispose()
 
     if (this.player.usingPlugin('peertubeDock')) this.player.peertubeDock().dispose()
 
@@ -307,7 +312,7 @@ export class PeerTubePlayer {
       videoUUID: this.currentLoadOptions.videoUUID,
       videoIsLive: this.currentLoadOptions.isLive,
       mode: this.currentLoadOptions.mode,
-      p2pEnabled: this.currentLoadOptions.p2pEnabled
+      hlsVideoFiles: this.currentLoadOptions.hls?.videoFiles
     })
 
     this.player.videoFlipHorizontallyPlugin()
@@ -350,6 +355,10 @@ export class PeerTubePlayer {
 
     if (this.currentLoadOptions.nsfwWarning) {
       this.player.peertubeNSFW(this.currentLoadOptions.nsfwWarning)
+    }
+
+    if (this.currentLoadOptions.commercialContent && this.currentLoadOptions.commercialContent !== VideoCommercialContent.NONE) {
+      this.player.peertubeCommercialContent({ commercialContent: this.currentLoadOptions.commercialContent })
     }
   }
 
@@ -465,6 +474,8 @@ export class PeerTubePlayer {
       previousVideo: () => this.currentLoadOptions.previousVideo
     })
 
+    const autoplay = this.getAutoPlayValue(this.currentLoadOptions.autoplay)
+
     const videojsOptions = {
       html5,
 
@@ -477,10 +488,14 @@ export class PeerTubePlayer {
         ? this.options.muted
         : undefined, // Undefined so the player knows it has to check the local storage
 
-      autoplay: this.getAutoPlayValue(this.currentLoadOptions.autoplay),
+      autoplay,
 
       poster: getPoster(),
       preload: 'none' as 'none',
+
+      // The main content flag determines whether the poster should be prioritized for fetching
+      // Fetch it the user doesn't have autoplay, or if we think autoplay will be blocked (unmuted autoplay for example)
+      mainContent: this.options.mainContent === true && (autoplay === false || (autoplay === 'play' && !hasUserActivation())),
 
       inactivityTimeout: this.options.inactivityTimeout,
       playbackRates: [ 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3 ],

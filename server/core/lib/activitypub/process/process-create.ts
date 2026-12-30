@@ -10,18 +10,20 @@ import {
   VideoObject,
   WatchActionObject
 } from '@peertube/peertube-models'
+import { isCreateActivityValid } from '@server/helpers/custom-validators/activitypub/activity.js'
 import { CONFIG } from '@server/initializers/config.js'
+import { loadVideoByUrl } from '@server/lib/model-loaders/index.js'
 import { isBlockedByServerOrAccount } from '@server/lib/blocklist.js'
 import { isRedundancyAccepted } from '@server/lib/redundancy.js'
 import { VideoCommentModel } from '@server/models/video/video-comment.js'
 import { VideoModel } from '@server/models/video/video.js'
-import { retryTransactionWrapper } from '../../../helpers/database-utils.js'
-import { logger } from '../../../helpers/logger.js'
-import { sequelizeTypescript } from '../../../initializers/database.js'
+import { retryTransactionWrapper, runTransaction } from '../../../helpers/database-utils.js'
+import { createLogger } from '../../../helpers/logger.js'
 import { APProcessorOptions } from '../../../types/activitypub-processor.model.js'
 import { MActorSignature, MCommentOwnerVideo, MVideoAccountLightBlacklistAllFiles } from '../../../types/models/index.js'
 import { Notifier } from '../../notifier/index.js'
 import { fetchAPObjectIfNeeded } from '../activity.js'
+import { runWithAPObjectLock } from '../ap-object-lock.js'
 import { createOrUpdateCacheFile } from '../cache-file.js'
 import { createOrUpdateLocalVideoViewer } from '../local-video-viewer.js'
 import { createOrUpdateVideoPlaylist } from '../playlists/index.js'
@@ -31,12 +33,36 @@ import { checkUrlsSameHost, getLocalApproveReplyActivityPubUrl } from '../url.js
 import { resolveThread } from '../video-comments.js'
 import { canVideoBeFederated, getOrCreateAPVideo } from '../videos/index.js'
 
+const logger = createLogger()
+
 async function processCreateActivity (options: APProcessorOptions<ActivityCreate<ActivityCreateObject>>) {
   const { activity, byActor } = options
 
   // Only notify if it is not from a fetcher job
   const notify = options.fromFetch !== true
+
+  if (typeof activity.object === 'string') {
+    // Known video: no need to fetch the object, getOrCreateAPVideo refreshes it if needed
+    if (await loadVideoByUrl(activity.object, 'unsafe-immutable-only')) {
+      return processCreateVideo(activity.object, notify)
+    }
+  }
+
   const activityObject = await fetchAPObjectIfNeeded<Exclude<ActivityObject, AbuseObject>>(activity.object)
+
+  // The object can be referenced by URL: check the fetched object
+  if (typeof activity.object === 'string') {
+    if (!isCreateActivityValid({ ...activity, object: activityObject })) {
+      logger.warn('Fetched object %s of create activity %s is invalid, skipping.', activity.object, activity.id)
+      return
+    }
+
+    if (checkUrlsSameHost(activityObject.id, activity.object) !== true) {
+      logger.warn('Fetched object id %s is not on the same host as URL %s, skipping.', activityObject.id, activity.object)
+      return
+    }
+  }
+
   const activityType = activityObject.type
 
   if (activityType === 'Video') {
@@ -47,22 +73,32 @@ async function processCreateActivity (options: APProcessorOptions<ActivityCreate
     // Comments will be fetched from videos
     if (options.fromFetch) return
 
-    return retryTransactionWrapper(processCreateVideoComment, activity, activityObject, byActor, options.fromFetch)
+    return runWithAPObjectLock(activityObject.id, () => {
+      return retryTransactionWrapper(() => {
+        return processCreateVideoComment(activity as ActivityCreate<VideoCommentObject | string>, activityObject, byActor, false)
+      })
+    })
   }
 
   if (activityType === 'WatchAction') {
     // Watch actions are only sent to the inbox of the video origin, so we never have to process a fetched one
     if (options.fromFetch) return
 
-    return retryTransactionWrapper(processCreateWatchAction, activityObject, byActor)
+    return retryTransactionWrapper(() => processCreateWatchAction(activityObject, byActor))
   }
 
   if (activityType === 'CacheFile') {
-    return retryTransactionWrapper(processCreateCacheFile, activity, activityObject, byActor)
+    return runWithAPObjectLock(activityObject.id, () => {
+      return retryTransactionWrapper(() => {
+        return processCreateCacheFile(activity as ActivityCreate<CacheFileObject | string>, activityObject, byActor)
+      })
+    })
   }
 
   if (activityType === 'Playlist') {
-    return retryTransactionWrapper(processCreatePlaylist, activity, activityObject, byActor)
+    return retryTransactionWrapper(() => {
+      return processCreatePlaylist(activity as ActivityCreate<PlaylistObject | string>, activityObject, byActor)
+    })
   }
 
   logger.warn('Unknown activity object type %s when creating activity.', activityType, { activity: activity.id })
@@ -77,9 +113,8 @@ export {
 
 // ---------------------------------------------------------------------------
 
-async function processCreateVideo (videoToCreateData: VideoObject, notify: boolean) {
-  const syncParam = { rates: false, shares: false, comments: false, refreshVideo: false }
-  const { video, created } = await getOrCreateAPVideo({ videoObject: videoToCreateData, syncParam })
+async function processCreateVideo (videoToCreateData: VideoObject | string, notify: boolean) {
+  const { video, created } = await getOrCreateAPVideo({ videoObject: videoToCreateData })
 
   if (created && notify) Notifier.Instance.notifyOnNewVideoOrLiveIfNeeded(video)
 
@@ -100,11 +135,11 @@ async function processCreateCacheFile (
     return
   }
 
-  await sequelizeTypescript.transaction(async t => {
+  const redundancy = await runTransaction(t => {
     return createOrUpdateCacheFile(cacheFile, video, byActor, t)
   })
 
-  if (video.isLocal()) {
+  if (redundancy && video.isLocal()) {
     // Don't resend the activity to the sender
     const exceptions = [ byActor ]
     await forwardVideoRelatedActivity({ activity, transaction: undefined, followersException: exceptions, video, parallelizable: false })
@@ -119,10 +154,16 @@ async function processCreateWatchAction (watchAction: WatchActionObject, byActor
     return
   }
 
-  const video = await VideoModel.loadByUrl(watchAction.object)
+  const video = await VideoModel.loadByUrlWithBlacklist(watchAction.object)
   if (!video || video.remote) return
 
-  await sequelizeTypescript.transaction(async t => {
+  // Private, unlisted (if not federated) or blacklisted local videos are not known by remote instances
+  if (!canVideoBeFederated(video)) {
+    logger.debug('Ignoring watch action %s of local video %s that cannot be federated.', watchAction.id, video.url)
+    return
+  }
+
+  await runTransaction(async t => {
     return createOrUpdateLocalVideoViewer(watchAction, video, t)
   })
 }
@@ -143,6 +184,7 @@ async function processCreateVideoComment (
   let video: MVideoAccountLightBlacklistAllFiles
   let created: boolean
   let comment: MCommentOwnerVideo
+  let heldForAutoTags: boolean
 
   try {
     const resolveThreadResult = await resolveThread({ url: commentObject.id, isVideo: false })
@@ -151,6 +193,7 @@ async function processCreateVideoComment (
     video = resolveThreadResult.video
     created = resolveThreadResult.commentCreated
     comment = resolveThreadResult.comment
+    heldForAutoTags = resolveThreadResult.heldForAutoTags
   } catch (err) {
     logger.debug(
       'Cannot process video comment because we could not resolve thread %s. Maybe it was not a video thread, so skip it.',
@@ -187,7 +230,8 @@ async function processCreateVideoComment (
     }
   }
 
-  if (created) Notifier.Instance.notifyOnNewComment(comment)
+  // The `build-object-automatic-tags` job notifies once the held status of the comment is final
+  if (created && !heldForAutoTags) Notifier.Instance.notifyOnNewComment(comment)
 }
 
 // The origin instance re-sends us the comment when we approved the reply

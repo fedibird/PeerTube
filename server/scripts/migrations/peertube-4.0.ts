@@ -1,7 +1,4 @@
-import Bluebird from 'bluebird'
-import { move } from 'fs-extra/esm'
-import { readFile, writeFile } from 'fs/promises'
-import { join } from 'path'
+import { promiseMap } from '@peertube/peertube-core-utils'
 import { initDatabaseModels } from '@server/initializers/database.js'
 import { federateVideoIfNeeded } from '@server/lib/activitypub/videos/index.js'
 import { JobQueue } from '@server/lib/job-queue/index.js'
@@ -11,8 +8,14 @@ import {
   getHLSResolutionPlaylistFilename
 } from '@server/lib/paths.js'
 import { VideoPathManager } from '@server/lib/video-path-manager.js'
+import { ApplicationModel } from '@server/models/application/application.js'
 import { VideoStreamingPlaylistModel } from '@server/models/video/video-streaming-playlist.js'
 import { VideoModel } from '@server/models/video/video.js'
+import { move } from 'fs-extra/esm'
+import { readFile, writeFile } from 'fs/promises'
+import { join } from 'path'
+
+const MIGRATION_NAME = 'peertube-4.0'
 
 run()
   .then(() => process.exit(0))
@@ -22,21 +25,23 @@ run()
   })
 
 async function run () {
-  console.log('Migrate old HLS paths to new format.')
-
   await initDatabaseModels(true)
+
+  console.log('Migrate old HLS paths to new format.')
 
   JobQueue.Instance.init()
 
   const ids = await VideoModel.listLocalIds()
 
-  await Bluebird.map(ids, async id => {
+  await promiseMap(ids, async id => {
     try {
       await processVideo(id)
     } catch (err) {
       console.error('Cannot process video %s.', { err })
     }
   }, { concurrency: 5 })
+
+  await ApplicationModel.setManualMigrationScriptRun(MIGRATION_NAME)
 
   console.log('Migration finished!')
 }
@@ -102,8 +107,8 @@ async function processVideo (videoId: number) {
   // Everything worked, we can save the playlist now
   await playlist.save()
 
-  const allVideo = await VideoModel.loadFull(video.id)
-  await federateVideoIfNeeded(allVideo, false)
+  const videoAP = await VideoModel.loadAP(video.id)
+  await federateVideoIfNeeded({ video: videoAP })
 
   console.log(`Successfully moved HLS files of ${video.name}.`)
 }

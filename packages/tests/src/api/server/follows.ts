@@ -1,7 +1,7 @@
 /* oxlint-disable @typescript-eslint/no-unused-expressions,@typescript-eslint/require-await */
 
-import { Video, VideoCommentPolicy, VideoPrivacy } from '@peertube/peertube-models'
 import { wait } from '@peertube/peertube-core-utils'
+import { Video, VideoCommentPolicy, VideoPrivacy } from '@peertube/peertube-models'
 import { PeerTubeServer, cleanupTests, createMultipleServers, setAccessTokensToServers, waitJobs } from '@peertube/peertube-server-commands'
 import { expectAccountFollows, expectChannelsFollows } from '@tests/shared/actors.js'
 import { testCaptionFile } from '@tests/shared/captions.js'
@@ -509,8 +509,8 @@ describe('Test follows', function () {
           expect(comment.account.name).to.equal('root')
           expect(comment.account.host).to.equal(servers[2].host)
           expect(comment.totalReplies).to.equal(3)
-          expect(dateIsValid(comment.createdAt as string)).to.be.true
-          expect(dateIsValid(comment.updatedAt as string)).to.be.true
+          expect(dateIsValid(comment.createdAt)).to.be.true
+          expect(dateIsValid(comment.updatedAt)).to.be.true
 
           const threadId = comment.threadId
 
@@ -540,7 +540,7 @@ describe('Test follows', function () {
           expect(deletedComment.inReplyToCommentId).to.be.null
           expect(deletedComment.account).to.be.null
           expect(deletedComment.totalReplies).to.equal(2)
-          expect(dateIsValid(deletedComment.deletedAt as string)).to.be.true
+          expect(dateIsValid(deletedComment.deletedAt)).to.be.true
 
           const tree = await servers[0].comments.getThread({ videoId: video4.id, threadId: deletedComment.threadId })
           const [ commentRoot, deletedChildRoot ] = tree.children
@@ -579,8 +579,6 @@ describe('Test follows', function () {
       })
 
       it('Should unfollow server 3 on server 1 and does not list server 3 videos', async function () {
-        this.timeout(5000)
-
         await servers[0].follows.unfollow({ target: servers[2] })
 
         await waitJobs(servers)

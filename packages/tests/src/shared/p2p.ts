@@ -1,15 +1,15 @@
-import { VideoFile } from '@peertube/peertube-models'
+import { HttpStatusCode, VideoFile } from '@peertube/peertube-models'
 import { PeerTubeServer } from '@peertube/peertube-server-commands'
-import { OverloadedParameters } from '@peertube/peertube-typescript-utils'
 import { expect } from 'chai'
 import { readFile } from 'fs/promises'
 import type { Instance as MagnetUriInstance } from 'magnet-uri'
-import type { ParseTorrent } from 'parse-torrent'
+import type { Instance as ParseTorrentInstance } from 'parse-torrent'
 import { basename, join } from 'path'
-import type { Torrent, Instance, WebTorrent } from 'webtorrent'
+import type WebTorrent from 'webtorrent'
+import type { Torrent } from 'webtorrent'
 
 export async function checkWebTorrentWorks (magnetUri: string, pathMatch?: RegExp) {
-  let res: { webtorrent: Instance, torrent: Torrent }
+  let res: { webtorrent: WebTorrent, torrent: Torrent }
 
   try {
     res = await webtorrentAdd(magnetUri)
@@ -33,7 +33,7 @@ export async function checkWebTorrentWorks (magnetUri: string, pathMatch?: RegEx
   webtorrent.destroy()
 }
 
-export async function parseTorrentVideo (server: PeerTubeServer, file: VideoFile): Promise<OverloadedParameters<ReturnType<ParseTorrent>>> {
+export async function parseTorrentVideo (server: PeerTubeServer, file: VideoFile): Promise<ParseTorrentInstance> {
   const torrentName = basename(file.torrentUrl)
   const torrentPath = server.servers.buildDirectory(join('torrents', torrentName))
 
@@ -50,20 +50,33 @@ export async function magnetUriEncode (data: MagnetUriInstance) {
   return (await import('magnet-uri')).encode(data)
 }
 
+export function getTorrentInfoHash (magnetUri: string) {
+  return new URL(magnetUri).searchParams.get('xt').replace('urn:btih:', '')
+}
+
+export async function fetchTorrent (url: string) {
+  const res = await fetch(url)
+  expect(res.status, url).to.equal(HttpStatusCode.OK_200)
+
+  const parseTorrent = (await import('parse-torrent')).default
+
+  return parseTorrent(Buffer.from(await res.arrayBuffer()))
+}
+
 // ---------------------------------------------------------------------------
 // Private
 // ---------------------------------------------------------------------------
 
 async function webtorrentAdd (torrentId: string) {
-  const WebTorrent: WebTorrent = (await import('webtorrent')).default
+  const WebTorrentClass = (await import('webtorrent')).default
 
-  const webtorrent = new WebTorrent({
+  const webtorrent = new WebTorrentClass({
     natUpnp: false,
     natPmp: false,
     utp: false,
     lsd: false,
     dht: false
-  } as any)
+  })
 
   webtorrent.on('error', err => console.error('Error in webtorrent', err))
 

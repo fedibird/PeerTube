@@ -1,8 +1,7 @@
 import { ActivityDelete } from '@peertube/peertube-models'
 import { isAccountActor, isChannelActor } from '@server/helpers/actors.js'
-import { retryTransactionWrapper } from '../../../helpers/database-utils.js'
-import { logger } from '../../../helpers/logger.js'
-import { sequelizeTypescript } from '../../../initializers/database.js'
+import { retryTransactionWrapper, runTransaction } from '../../../helpers/database-utils.js'
+import { createLogger } from '../../../helpers/logger.js'
 import { ActorModel } from '../../../models/actor/actor.js'
 import { VideoCommentModel } from '../../../models/video/video-comment.js'
 import { VideoPlaylistModel } from '../../../models/video/video-playlist.js'
@@ -15,15 +14,32 @@ import {
   MActorSignature,
   MChannelAccountActor,
   MChannelActor,
-  MCommentOwnerVideo
+  MCommentOwnerVideo,
+  MVideoAccountLightBlacklistAllFiles,
+  MVideoPlaylistAccountThumbnail
 } from '../../../types/models/index.js'
+import { runWithAPObjectLock } from '../ap-object-lock.js'
 import { forwardVideoRelatedActivity } from '../send/shared/send-utils.js'
+
+const logger = createLogger()
 
 async function processDeleteActivity (options: APProcessorOptions<ActivityDelete>) {
   const { activity, byActor } = options
 
   const objectUrl = typeof activity.object === 'string' ? activity.object : activity.object.id
 
+  return runWithAPObjectLock(objectUrl, () => processDelete(byActor, activity, objectUrl))
+}
+
+// ---------------------------------------------------------------------------
+
+export {
+  processDeleteActivity
+}
+
+// ---------------------------------------------------------------------------
+
+async function processDelete (byActor: MActorSignature, activity: ActivityDelete, objectUrl: string) {
   if (activity.actor === objectUrl) {
     // We need more attributes (all the account and channel)
     const byActorFull = await ActorModel.loadByUrlAndPopulateAccountAndChannel(byActor.url)
@@ -35,20 +51,20 @@ async function processDeleteActivity (options: APProcessorOptions<ActivityDelete
       const accountToDelete = byActorFull.Account as MAccountActor
       accountToDelete.Actor = byActorFull
 
-      return retryTransactionWrapper(processDeleteAccount, accountToDelete)
+      return retryTransactionWrapper(() => processDeleteAccount(accountToDelete))
     } else if (isChannelActor(byActorFull.type)) {
       if (!byActorFull.VideoChannel) throw new Error('Actor ' + byActorFull.url + ' is a group but we cannot find it in database.')
 
       const channelToDelete = byActorFull.VideoChannel as MChannelAccountActor & { Actor: MActorFull }
       channelToDelete.Actor = byActorFull
-      return retryTransactionWrapper(processDeleteVideoChannel, channelToDelete)
+      return retryTransactionWrapper(() => processDeleteVideoChannel(channelToDelete))
     }
   }
 
   {
     const videoCommentInstance = await VideoCommentModel.loadByUrlAndPopulateAccountAndVideoAndReply(objectUrl)
     if (videoCommentInstance) {
-      return retryTransactionWrapper(processDeleteVideoComment, byActor, videoCommentInstance, activity)
+      return retryTransactionWrapper(() => processDeleteVideoComment(byActor, videoCommentInstance, activity))
     }
   }
 
@@ -57,7 +73,7 @@ async function processDeleteActivity (options: APProcessorOptions<ActivityDelete
     if (videoInstance) {
       if (videoInstance.isLocal()) throw new Error(`Remote instance cannot delete owned video ${videoInstance.url}.`)
 
-      return retryTransactionWrapper(processDeleteVideo, byActor, videoInstance)
+      return retryTransactionWrapper(() => processDeleteVideo(byActor, videoInstance))
     }
   }
 
@@ -66,25 +82,17 @@ async function processDeleteActivity (options: APProcessorOptions<ActivityDelete
     if (videoPlaylist) {
       if (videoPlaylist.isLocal()) throw new Error(`Remote instance cannot delete owned playlist ${videoPlaylist.url}.`)
 
-      return retryTransactionWrapper(processDeleteVideoPlaylist, byActor, videoPlaylist)
+      return retryTransactionWrapper(() => processDeleteVideoPlaylist(byActor, videoPlaylist))
     }
   }
 
   return undefined
 }
 
-// ---------------------------------------------------------------------------
-
-export {
-  processDeleteActivity
-}
-
-// ---------------------------------------------------------------------------
-
-async function processDeleteVideo (actor: MActor, videoToDelete: VideoModel) {
+async function processDeleteVideo (actor: MActor, videoToDelete: MVideoAccountLightBlacklistAllFiles) {
   logger.debug('Removing remote video "%s".', videoToDelete.uuid)
 
-  await sequelizeTypescript.transaction(async t => {
+  await runTransaction(async t => {
     if (videoToDelete.VideoChannel.Account.Actor.id !== actor.id) {
       throw new Error('Account ' + actor.url + ' does not own video channel ' + videoToDelete.VideoChannel.Actor.url)
     }
@@ -95,10 +103,10 @@ async function processDeleteVideo (actor: MActor, videoToDelete: VideoModel) {
   logger.info('Remote video with uuid %s removed.', videoToDelete.uuid)
 }
 
-async function processDeleteVideoPlaylist (actor: MActor, playlistToDelete: VideoPlaylistModel) {
+async function processDeleteVideoPlaylist (actor: MActor, playlistToDelete: MVideoPlaylistAccountThumbnail) {
   logger.debug('Removing remote video playlist "%s".', playlistToDelete.uuid)
 
-  await sequelizeTypescript.transaction(async t => {
+  await runTransaction(async t => {
     if (playlistToDelete.OwnerAccount.Actor.id !== actor.id) {
       throw new Error('Account ' + actor.url + ' does not own video playlist ' + playlistToDelete.url)
     }
@@ -112,7 +120,7 @@ async function processDeleteVideoPlaylist (actor: MActor, playlistToDelete: Vide
 async function processDeleteAccount (accountToRemove: MAccountActor) {
   logger.debug('Removing remote account "%s".', accountToRemove.Actor.url)
 
-  await sequelizeTypescript.transaction(async t => {
+  await runTransaction(async t => {
     await accountToRemove.destroy({ transaction: t })
   })
 
@@ -122,7 +130,7 @@ async function processDeleteAccount (accountToRemove: MAccountActor) {
 async function processDeleteVideoChannel (videoChannelToRemove: MChannelActor) {
   logger.debug('Removing remote video channel "%s".', videoChannelToRemove.Actor.url)
 
-  await sequelizeTypescript.transaction(async t => {
+  await runTransaction(async t => {
     await videoChannelToRemove.destroy({ transaction: t })
   })
 
@@ -135,7 +143,7 @@ function processDeleteVideoComment (byActor: MActorSignature, videoComment: MCom
 
   logger.debug('Removing remote video comment "%s".', videoComment.url)
 
-  return sequelizeTypescript.transaction(async t => {
+  return runTransaction(async t => {
     if (byActor.Account.id !== videoComment.Account.id && byActor.Account.id !== videoComment.Video.VideoChannel.accountId) {
       throw new Error(`Account ${byActor.url} does not own video comment ${videoComment.url} or video ${videoComment.Video.url}`)
     }

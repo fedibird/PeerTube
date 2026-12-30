@@ -8,12 +8,15 @@ import {
   NSFWFlag,
   PlayerVideoSettings,
   PlayerVideoSettingsUpdate,
+  VideoAIUsage,
+  VideoCommercialContent,
   VideoCaption,
   VideoChapter,
   VideoCreate,
   VideoDetails,
   VideoEmbedPrivacy,
   VideoEmbedPrivacyPolicy,
+  VideoEmbedPrivacyPolicyType,
   VideoEmbedPrivacyUpdate,
   VideoImportCreate,
   VideoPrivacy,
@@ -81,13 +84,15 @@ type StudioForm = {
 type PlayerSettingsForm = PlayerVideoSettingsUpdate
 
 type EmbedPrivacyForm = {
-  videoPrivacyEmbedEnableAllowlist?: boolean
+  videoPrivacyEmbedPolicy?: VideoEmbedPrivacyPolicyType
   videoPrivacyEmbedAllowlistDomains?: string
 }
 
 // ---------------------------------------------------------------------------
 
 type LoadFromPublishOptions = Required<Pick<VideoCreate, 'channelId' | 'support'>> & Partial<Pick<VideoCreate, 'name'>> & {
+  channelName: string
+  channelDisplayName: string
   user: AuthUser
 }
 
@@ -124,9 +129,13 @@ type UpdateFromAPIOptions = {
     | 'waitTranscoding'
     | 'support'
     | 'commentsPolicy'
+    | 'recommendationScope'
+    | 'aiUsage'
+    | 'commercialContent'
     | 'downloadEnabled'
     | 'pluginData'
     | 'scheduledUpdate'
+    | 'publishedAt'
     | 'originallyPublishedAt'
     | 'duration'
     | 'likes'
@@ -179,6 +188,11 @@ export class VideoEdit {
 
   private videoImport: Pick<VideoImportCreate, 'magnetUri' | 'torrentfile' | 'targetUrl'>
 
+  private initialMetadata: {
+    accountName: string
+    channelId: number
+  }
+
   private metadata: Partial<{
     id: number
     uuid: string
@@ -192,12 +206,14 @@ export class VideoEdit {
     likes: number
     blacklisted: boolean
     blacklistedReason: string
-
-    ownerAccountId: number
-    ownerAccountDisplayName: string
+    publishedAt: Date
 
     live: Pick<LiveVideo, 'rtmpUrl' | 'rtmpsUrl' | 'streamKey'>
     videoSource: VideoSource
+
+    accountName: string
+    channelName: string
+    channelDisplayName: string
   }> = {}
 
   private videoAttributes: {
@@ -208,6 +224,7 @@ export class VideoEdit {
     state: VideoStateType
     privacy: VideoEditPrivacyType
     isLive: boolean
+    publishedAt: Date
     aspectRatio: number
     duration: number
     views: number
@@ -217,8 +234,9 @@ export class VideoEdit {
     blacklisted: boolean
     blacklistedReason: string
 
-    ownerAccountId: number
-    ownerAccountDisplayName: string
+    accountName: string
+    channelName: string
+    channelDisplayName: string
 
     live?: Pick<LiveVideo, 'rtmpUrl' | 'rtmpsUrl' | 'streamKey'>
   }
@@ -262,6 +280,8 @@ export class VideoEdit {
     return videoEdit
   }
 
+  // False positive
+  // eslint-disable-next-line @typescript-eslint/no-unused-private-class-members
   private loadFromImport (options: CreateFromImportOptions) {
     this.loadFromPublish(options, false)
 
@@ -283,6 +303,8 @@ export class VideoEdit {
     return videoEdit
   }
 
+  // False positive
+  // eslint-disable-next-line @typescript-eslint/no-unused-private-class-members
   private loadFromLive (options: CreateFromLiveOptions) {
     this.loadFromPublish(options, true)
 
@@ -320,6 +342,9 @@ export class VideoEdit {
     this.common.downloadEnabled = serverDefaults.publish.downloadEnabled
     this.common.licence = serverDefaults.publish.licence
     this.common.commentsPolicy = serverDefaults.publish.commentsPolicy
+    this.common.recommendationScope = serverDefaults.publish.recommendationScope
+    this.common.aiUsage = VideoAIUsage.NOT_SPECIFIED
+    this.common.commercialContent = VideoCommercialContent.NONE
     this.common.nsfw = this.serverConfig.instance.isNSFW
 
     this.common.waitTranscoding = true
@@ -330,8 +355,14 @@ export class VideoEdit {
     this.metadata.downloads = 0
     this.metadata.likes = 0
 
-    this.metadata.ownerAccountDisplayName = options.user.account.displayName
-    this.metadata.ownerAccountId = options.user.account.id
+    this.metadata.accountName = options.user.account.name
+    this.metadata.channelName = options.channelName
+    this.metadata.channelDisplayName = options.channelDisplayName
+
+    this.initialMetadata = {
+      accountName: this.metadata.accountName,
+      channelId: this.common.channelId
+    }
 
     this.updateAfterChange()
   }
@@ -404,6 +435,9 @@ export class VideoEdit {
         waitTranscoding: video.waitTranscoding ?? null,
         support: video.support ?? '',
         commentsPolicy: video.commentsPolicy?.id ?? null,
+        recommendationScope: video.recommendationScope?.id ?? null,
+        aiUsage: video.aiUsage?.id ?? null,
+        commercialContent: video.commercialContent?.id ?? null,
 
         downloadEnabled: video.downloadEnabled ?? null,
 
@@ -441,6 +475,7 @@ export class VideoEdit {
     // ---------------------------------------------------------------------------
 
     this.metadata.id = video.id
+    this.metadata.publishedAt = new Date(video.publishedAt.toString())
     this.metadata.uuid = video.uuid
     this.metadata.shortUUID = video.shortUUID
 
@@ -455,8 +490,14 @@ export class VideoEdit {
 
     this.metadata.isLive = video.isLive
 
-    this.metadata.ownerAccountDisplayName = video.channel.ownerAccount.displayName
-    this.metadata.ownerAccountId = video.channel.ownerAccount.id
+    this.metadata.accountName = video.channel.ownerAccount.name
+    this.metadata.channelName = video.channel.name
+    this.metadata.channelDisplayName = video.channel.displayName
+
+    this.initialMetadata = {
+      accountName: this.metadata.accountName,
+      channelId: this.common.channelId
+    }
   }
 
   loadPluginDataDefaults (pluginDefaults: Record<string, string | boolean>) {
@@ -558,6 +599,9 @@ export class VideoEdit {
     if (values.waitTranscoding !== undefined) this.common.waitTranscoding = values.waitTranscoding
     if (values.support !== undefined) this.common.support = values.support
     if (values.commentsPolicy !== undefined) this.common.commentsPolicy = values.commentsPolicy
+    if (values.recommendationScope !== undefined) this.common.recommendationScope = values.recommendationScope
+    if (values.aiUsage !== undefined) this.common.aiUsage = values.aiUsage
+    if (values.commercialContent !== undefined) this.common.commercialContent = values.commercialContent
     if (values.downloadEnabled !== undefined) this.common.downloadEnabled = values.downloadEnabled
     if (values.thumbnailfile !== undefined) this.common.thumbnailfile = values.thumbnailfile
     if (values.pluginData !== undefined) this.common.pluginData = values.pluginData
@@ -627,6 +671,18 @@ export class VideoEdit {
     this.updateAfterChange()
   }
 
+  loadChannelChange (options: {
+    name: string
+    displayName: string
+    ownerAccountName: string
+  }) {
+    this.metadata.channelName = options.name
+    this.metadata.channelDisplayName = options.displayName
+    this.metadata.accountName = options.ownerAccountName
+
+    this.updateAfterChange()
+  }
+
   toCommonFormPatch () {
     const json: Required<CommonUpdateForm> = {
       category: this.common.category,
@@ -643,6 +699,9 @@ export class VideoEdit {
       nsfwSummary: this.common.nsfwSummary,
 
       commentsPolicy: this.common.commentsPolicy,
+      recommendationScope: this.common.recommendationScope,
+      aiUsage: this.common.aiUsage,
+      commercialContent: this.common.commercialContent,
       waitTranscoding: this.common.waitTranscoding,
       channelId: this.common.channelId,
       privacy: this.common.privacy,
@@ -712,6 +771,9 @@ export class VideoEdit {
       nsfwSummary: this.common.nsfwSummary || null,
       waitTranscoding: this.common.waitTranscoding,
       commentsPolicy: this.common.commentsPolicy,
+      recommendationScope: this.common.recommendationScope,
+      aiUsage: this.common.aiUsage,
+      commercialContent: this.common.commercialContent,
       downloadEnabled: this.common.downloadEnabled,
       thumbnailfile: this.common.thumbnailfile,
       scheduleUpdate: this.common.scheduleUpdate || null,
@@ -919,24 +981,24 @@ export class VideoEdit {
 
   loadFromEmbedPrivacyForm (value: EmbedPrivacyForm) {
     this.embedPrivacy = {
-      policy: value.videoPrivacyEmbedEnableAllowlist
-        ? VideoEmbedPrivacyPolicy.ALLOWLIST
-        : VideoEmbedPrivacyPolicy.ALL_ALLOWED,
+      policy: value.videoPrivacyEmbedPolicy ?? VideoEmbedPrivacyPolicy.ALL_ALLOWED,
 
-      domains: splitAndGetNotEmpty(value.videoPrivacyEmbedAllowlistDomains)
+      domains: value.videoPrivacyEmbedPolicy === VideoEmbedPrivacyPolicy.ALLOWLIST
+        ? splitAndGetNotEmpty(value.videoPrivacyEmbedAllowlistDomains)
+        : []
     }
   }
 
   toEmbedPrivacyFormPatch (): Required<EmbedPrivacyForm> {
     if (!this.embedPrivacy) {
       return {
-        videoPrivacyEmbedEnableAllowlist: false,
+        videoPrivacyEmbedPolicy: VideoEmbedPrivacyPolicy.ALL_ALLOWED,
         videoPrivacyEmbedAllowlistDomains: ''
       }
     }
 
     return {
-      videoPrivacyEmbedEnableAllowlist: this.embedPrivacy.policy === VideoEmbedPrivacyPolicy.ALLOWLIST,
+      videoPrivacyEmbedPolicy: this.embedPrivacy.policy,
       videoPrivacyEmbedAllowlistDomains: this.embedPrivacy.domains.join('\n')
     }
   }
@@ -955,6 +1017,10 @@ export class VideoEdit {
 
   getVideoAttributes () {
     return this.videoAttributes
+  }
+
+  getInitialAttributes () {
+    return this.initialMetadata
   }
 
   getChaptersEdit () {
@@ -1154,6 +1220,7 @@ export class VideoEdit {
       state: this.metadata.state,
       privacy: this.common.privacy,
       isLive: this.metadata.isLive,
+      publishedAt: this.metadata.publishedAt,
       aspectRatio: this.metadata.aspectRatio,
       views: this.metadata.views,
       downloads: this.metadata.downloads,
@@ -1162,8 +1229,9 @@ export class VideoEdit {
       blacklisted: this.metadata.blacklisted,
       blacklistedReason: this.metadata.blacklistedReason,
 
-      ownerAccountId: this.metadata.ownerAccountId,
-      ownerAccountDisplayName: this.metadata.ownerAccountDisplayName,
+      accountName: this.metadata.accountName,
+      channelName: this.metadata.channelName,
+      channelDisplayName: this.metadata.channelDisplayName,
 
       live: this.metadata.live
     }
@@ -1212,6 +1280,11 @@ export class VideoEdit {
 
   onSave () {
     this.isNewVideo = false
+
+    this.initialMetadata = {
+      accountName: this.metadata.accountName,
+      channelId: this.common.channelId
+    }
   }
 
   enableCheckPluginChanges () {

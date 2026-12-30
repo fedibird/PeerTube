@@ -1,4 +1,12 @@
-import { HTTP_INTERCEPTORS, HttpErrorResponse, HttpEvent, HttpHandler, HttpInterceptor, HttpRequest } from '@angular/common/http'
+import {
+  HTTP_INTERCEPTORS,
+  HttpContextToken,
+  HttpErrorResponse,
+  HttpEvent,
+  HttpHandler,
+  HttpInterceptor,
+  HttpRequest
+} from '@angular/common/http'
 import { Injectable, Injector, inject } from '@angular/core'
 import { Router } from '@angular/router'
 import { AuthService } from '@app/core/auth/auth.service'
@@ -11,9 +19,12 @@ import {
   ServerErrorCode,
   ServerErrorCodeType
 } from '@peertube/peertube-models'
-import { isSameOrigin } from '@root-helpers/url'
+import { isBackendRequest } from '@root-helpers/url'
 import { Observable, throwError as observableThrowError, of } from 'rxjs'
 import { catchError, switchMap } from 'rxjs/operators'
+
+// Set it on a request whose caller handles a 401 response, instead of redirecting to the 401 page
+export const SKIP_UNAUTHENTICATED_REDIRECT = new HttpContextToken<boolean>(() => false)
 
 @Injectable()
 export class AuthInterceptor implements HttpInterceptor {
@@ -51,7 +62,7 @@ export class AuthInterceptor implements HttpInterceptor {
               return this.handleTokenExpired(req, next)
             }
 
-            if (err.status === HttpStatusCode.UNAUTHORIZED_401) {
+            if (err.status === HttpStatusCode.UNAUTHORIZED_401 && req.context.get(SKIP_UNAUTHENTICATED_REDIRECT) !== true) {
               return this.handleNotAuthenticated(err)
             }
           }
@@ -75,7 +86,7 @@ export class AuthInterceptor implements HttpInterceptor {
   private cloneRequestWithAuth (req: HttpRequest<any>) {
     const authHeaderValue = this.authService.getRequestHeaderValue()
 
-    const sameOrigin = req.url.startsWith('/') || isSameOrigin(getBackendUrl(), req.url)
+    const sameOrigin = isBackendRequest(getBackendUrl(), req.url)
 
     if (authHeaderValue === null || !sameOrigin) {
       return req

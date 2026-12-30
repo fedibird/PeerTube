@@ -1,5 +1,5 @@
 import { NgClass, NgTemplateOutlet } from '@angular/common'
-import { Component, HostListener, OnInit, inject, viewChild } from '@angular/core'
+import { Component, HostListener, OnInit, inject, viewChild, ChangeDetectionStrategy } from '@angular/core'
 import { ActivatedRoute, Router, RouterLink } from '@angular/router'
 import { AuthService, AuthUser, CanComponentDeactivate, CanDeactivateGuard, HooksService, ServerService } from '@app/core'
 import { AlertComponent } from '@app/shared/shared-main/common/alert.component'
@@ -22,6 +22,7 @@ import { VideoPublishResolverData } from './video-publish.resolver'
   selector: 'my-video-publish',
   templateUrl: './video-publish.component.html',
   styleUrls: [ './video-publish.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     RouterLink,
     NgTemplateOutlet,
@@ -145,8 +146,13 @@ export class VideoPublishComponent implements OnInit, CanComponentDeactivate {
     for (const component of components) {
       if (!component) continue
 
+      const result = await this.canDeactivateGuard.confirmDeactivate(component)
+
+      // The browser history navigation will update the URL, don't reset or redirect
+      if (result === 'pop-state') return
+
       // Restore old URL
-      if (!await this.canDeactivateGuard.canDeactivate(component)) {
+      if (result === 'stay') {
         if (this.publishedIdQuery) {
           this.manageController.silentRedirectOnManage(this.publishedIdQuery, this.route)
         } else if (this.uploadingQuery) {

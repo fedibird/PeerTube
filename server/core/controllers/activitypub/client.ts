@@ -23,12 +23,7 @@ import {
   getLocalVideoLikesActivityPubUrl,
   getLocalVideoSharesActivityPubUrl
 } from '../../lib/activitypub/url.js'
-import {
-  apVideoChaptersSetCacheKey,
-  buildAPVideoChaptersGroupsCache,
-  cacheRoute,
-  cacheRouteFactory
-} from '../../middlewares/cache/cache.js'
+import { apVideoSetCacheGroup, buildAPVideoGroupsCache, cacheRoute, cacheRouteFactory } from '../../middlewares/cache/cache.js'
 import {
   activityPubRateLimiter,
   asyncMiddleware,
@@ -141,14 +136,14 @@ activityPubClientRouter.get(
   executeIfActivityPub,
   activityPubRateLimiter,
   cacheRoute(ROUTE_CACHE_LIFETIME.ACTIVITY_PUB.VIDEOS),
-  asyncMiddleware(videoGetValidatorFactory('full')),
+  asyncMiddleware(videoGetValidatorFactory('ap')),
   asyncMiddleware(videoController)
 )
 activityPubClientRouter.get(
   '/videos/watch/:id/activity',
   executeIfActivityPub,
   activityPubRateLimiter,
-  asyncMiddleware(videoGetValidatorFactory('full')),
+  asyncMiddleware(videoGetValidatorFactory('ap')),
   asyncMiddleware(videoController)
 )
 activityPubClientRouter.get(
@@ -165,45 +160,53 @@ activityPubClientRouter.get(
   asyncMiddleware(videosShareValidator),
   asyncMiddleware(videoAnnounceController)
 )
+
+// ---------------------------------------------------------------------------
+
+const { middleware: videoSubResourcesCacheMiddleware, instance: videoSubResourcesApiCache } = cacheRouteFactory()
+
+for (const event of [ 'chapters-updated', 'local-video-federated', 'video-updated', 'video-deleted' ] as const) {
+  InternalEventEmitter.Instance.on(event, ({ video }) => {
+    if (video.remote) return
+
+    videoSubResourcesApiCache.clearGroupSafe(buildAPVideoGroupsCache({ videoUUID: video.uuid }))
+  })
+}
+
 activityPubClientRouter.get(
   '/videos/watch/:id/likes',
   executeIfActivityPub,
   activityPubRateLimiter,
+  videoSubResourcesCacheMiddleware(ROUTE_CACHE_LIFETIME.ACTIVITY_PUB.VIDEOS),
   asyncMiddleware(videoGetValidatorFactory('with-blacklist')),
+  apVideoSetCacheGroup,
   asyncMiddleware(videoLikesController)
 )
 activityPubClientRouter.get(
   '/videos/watch/:id/dislikes',
   executeIfActivityPub,
   activityPubRateLimiter,
+  videoSubResourcesCacheMiddleware(ROUTE_CACHE_LIFETIME.ACTIVITY_PUB.VIDEOS),
   asyncMiddleware(videoGetValidatorFactory('with-blacklist')),
+  apVideoSetCacheGroup,
   asyncMiddleware(videoDislikesController)
 )
 activityPubClientRouter.get(
   '/videos/watch/:id/player-settings',
   executeIfActivityPub,
   activityPubRateLimiter,
+  videoSubResourcesCacheMiddleware(ROUTE_CACHE_LIFETIME.ACTIVITY_PUB.VIDEOS),
   asyncMiddleware(videoGetValidatorFactory('with-blacklist')),
+  apVideoSetCacheGroup,
   asyncMiddleware(videoPlayerSettingsController)
 )
-
-// ---------------------------------------------------------------------------
-
-const { middleware: chaptersCacheRouteMiddleware, instance: chaptersApiCache } = cacheRouteFactory()
-
-InternalEventEmitter.Instance.on('chapters-updated', ({ video }) => {
-  if (video.remote) return
-
-  chaptersApiCache.clearGroupSafe(buildAPVideoChaptersGroupsCache({ videoId: video.uuid }))
-})
-
 activityPubClientRouter.get(
   '/videos/watch/:id/chapters',
   executeIfActivityPub,
   activityPubRateLimiter,
-  apVideoChaptersSetCacheKey,
-  chaptersCacheRouteMiddleware(ROUTE_CACHE_LIFETIME.ACTIVITY_PUB.VIDEOS),
+  videoSubResourcesCacheMiddleware(ROUTE_CACHE_LIFETIME.ACTIVITY_PUB.VIDEOS),
   asyncMiddleware(videoGetValidatorFactory('with-blacklist')),
+  apVideoSetCacheGroup,
   asyncMiddleware(videoChaptersController)
 )
 
@@ -269,7 +272,7 @@ activityPubClientRouter.get(
 )
 
 activityPubClientRouter.get(
-  '/videos/local-viewer/:localViewerId',
+  '/videos/local-viewer/:localViewerUUID',
   executeIfActivityPub,
   activityPubRateLimiter,
   asyncMiddleware(getVideoLocalViewerValidator),
@@ -332,18 +335,15 @@ function getAccountVideoRateFactory (rateType: VideoRateType) {
 }
 
 async function videoController (req: express.Request, res: express.Response) {
-  const video = res.locals.videoFull
+  const videoAP = res.locals.videoAP
 
-  if (redirectIfNotOwned(video.url, res)) return
-
-  // We need captions to render AP object
-  const videoAP = await video.lightAPToFullAP(undefined)
+  if (redirectIfNotOwned(videoAP.url, res)) return
 
   const audience = getVideoAudience({ account: videoAP.VideoChannel.Account, channel: videoAP.VideoChannel, privacy: videoAP.privacy })
   const videoObject = audiencify(await videoAP.toActivityPubObject(), audience)
 
   if (req.path.endsWith('/activity')) {
-    const data = buildCreateActivity(videoAP.url, video.VideoChannel.Account.Actor, videoObject, audience)
+    const data = buildCreateActivity(videoAP.url, videoAP.VideoChannel.Account.Actor, videoObject, audience)
     return activityPubResponse(activityPubContextify(data, 'Video', getContextFilter()), res)
   }
 

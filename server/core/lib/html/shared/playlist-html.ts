@@ -26,7 +26,7 @@ export class PlaylistHtml {
     ])
 
     // Let Angular application handle errors
-    if (!videoPlaylist || videoPlaylist.privacy === VideoPlaylistPrivacy.PRIVATE) {
+    if (!this.canBuildPlaylistTags(videoPlaylist, videoPlaylistId)) {
       res.status(HttpStatusCode.NOT_FOUND_404)
       return html
     }
@@ -51,7 +51,7 @@ export class PlaylistHtml {
 
     const [ html, playlist ] = await Promise.all([ PageHtml.getEmbedHTML(), playlistPromise ])
 
-    if (!playlist || playlist.privacy === VideoPlaylistPrivacy.PRIVATE) {
+    if (!this.canBuildPlaylistTags(playlist, playlistId)) {
       return buildEmptyEmbedHTML({ html, playlist })
     }
 
@@ -73,6 +73,15 @@ export class PlaylistHtml {
   // Private
   // ---------------------------------------------------------------------------
 
+  private static canBuildPlaylistTags (playlist: MVideoPlaylist, playlistId: string) {
+    if (!playlist || playlist.privacy === VideoPlaylistPrivacy.PRIVATE) return false
+
+    // Unlisted playlists can only be fetched using their UUID
+    if (playlist.privacy === VideoPlaylistPrivacy.UNLISTED && !validator.default.isUUID(playlistId, 4)) return false
+
+    return true
+  }
+
   private static buildPlaylistHTML (options: {
     req: express.Request
 
@@ -92,6 +101,10 @@ export class PlaylistHtml {
 
     let htmlResult = TagsHtml.addTitleTag(html, playlist.name)
     htmlResult = TagsHtml.addDescriptionTag(htmlResult, escapedTruncatedDescription)
+    htmlResult = TagsHtml.addServerRenderedContent(htmlResult, {
+      escapedTitle: escapeHTML(playlist.name),
+      markdownDescription: playlist.description
+    })
 
     return TagsHtml.addTags(htmlResult, {
       url: WEBSERVER.URL + playlist.getWatchStaticPath(),
@@ -115,7 +128,7 @@ export class PlaylistHtml {
       schemaType: 'ItemList',
 
       ogType: addOG
-        ? 'video' as 'video'
+        ? 'video'
         : undefined,
 
       twitterCard: addTwitterCard

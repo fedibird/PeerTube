@@ -1,4 +1,5 @@
-import { Component, inject, input, OnDestroy, OnInit, viewChild } from '@angular/core'
+import { ChangeDetectionStrategy, Component, inject, input, OnDestroy, OnInit, viewChild } from '@angular/core'
+import { DomSanitizer, SafeHtml } from '@angular/platform-browser'
 import { ConfirmService, HooksService, MarkdownService, Notifier, PluginService } from '@app/core'
 import { formatICU } from '@app/helpers'
 import { NgbTooltip } from '@ng-bootstrap/ng-bootstrap'
@@ -28,6 +29,8 @@ import { AbuseDetailsComponent } from './abuse-details.component'
 import { AbuseMessageModalComponent } from './abuse-message-modal.component'
 import { ModerationCommentModalComponent } from './moderation-comment-modal.component'
 import { ProcessedAbuse } from './processed-abuse.model'
+import { DisplayHandlePipe } from '@app/shared/shared-main/common/display-handle.pipe'
+import { DisplayHostPipe } from '@app/shared/shared-main/common/display-host.pipe'
 
 const debugLogger = debug('peertube:moderation:AbuseListTableComponent')
 
@@ -37,6 +40,7 @@ type DataLoaderParameter = Parameters<AbuseListTableComponent['_dataLoader']>[0]
   selector: 'my-abuse-list-table',
   templateUrl: './abuse-list-table.component.html',
   styleUrls: [ '../shared-moderation/moderation.scss', './abuse-list-table.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     NgbTooltip,
     ActionDropdownComponent,
@@ -49,7 +53,9 @@ type DataLoaderParameter = Parameters<AbuseListTableComponent['_dataLoader']>[0]
     PTDatePipe,
     TableComponent,
     NumberFormatterPipe,
-    AccountBlockBadgesComponent
+    AccountBlockBadgesComponent,
+    DisplayHandlePipe,
+    DisplayHostPipe
   ]
 })
 export class AbuseListTableComponent implements OnInit, OnDestroy {
@@ -61,6 +67,7 @@ export class AbuseListTableComponent implements OnInit, OnDestroy {
   private videoBlocklistService = inject(VideoBlockService)
   private confirmService = inject(ConfirmService)
   private markdownRenderer = inject(MarkdownService)
+  private domSanitizer = inject(DomSanitizer)
   private hooks = inject(HooksService)
   private pluginService = inject(PluginService)
 
@@ -271,16 +278,19 @@ export class AbuseListTableComponent implements OnInit, OnDestroy {
             video.channel.ownerAccount = new Account(abuse.video.channel.ownerAccount)
           }
 
-          let commentHTML: string
+          let commentHTML: SafeHtml
 
           if (abuse.comment) {
             if (abuse.comment.deleted) {
-              commentHTML = $localize`Deleted comment`
+              commentHTML = this.domSanitizer.bypassSecurityTrustHtml($localize`Deleted comment`)
             } else {
-              commentHTML = await this.markdownRenderer.textMarkdownToHTML({
-                markdown: abuse.comment.text,
-                withHtml: true
-              })
+              // Already sanitized by MarkdownService
+              commentHTML = this.domSanitizer.bypassSecurityTrustHtml(
+                await this.markdownRenderer.textMarkdownToHTML({
+                  markdown: abuse.comment.text,
+                  withHtml: true
+                })
+              )
             }
           }
 
@@ -338,8 +348,8 @@ export class AbuseListTableComponent implements OnInit, OnDestroy {
   private buildInternalActions (): DropdownActionForBuilder<ProcessedAbuse>[] {
     const messagesAction: DropdownActionForBuilder<ProcessedAbuse> = {
       label: this.isAdminView()
-        ? $localize`Messages with reporter`
-        : $localize`Messages with moderators`,
+        ? $localize`Messages with reporter...`
+        : $localize`Messages with moderators...`,
       handler: abuses => this.openAbuseMessagesModal(abuses[0]),
       isDisplayed: abuse => this.isLocalAbuse(abuse),
       enableBulk: false
@@ -376,7 +386,7 @@ export class AbuseListTableComponent implements OnInit, OnDestroy {
       messagesAction,
 
       {
-        label: () => $localize`Set internal note`,
+        label: () => $localize`Set internal note...`,
         handler: abuses => this.openModerationCommentModal(abuses),
         isDisplayed: () => this.isAdminView(),
         enableBulk: true
@@ -718,7 +728,8 @@ export class AbuseListTableComponent implements OnInit, OnDestroy {
       })
   }
 
-  private toHtml (text: string) {
-    return this.markdownRenderer.textMarkdownToHTML({ markdown: text })
+  private async toHtml (text: string) {
+    // Already sanitized by MarkdownService
+    return this.domSanitizer.bypassSecurityTrustHtml(await this.markdownRenderer.textMarkdownToHTML({ markdown: text }))
   }
 }

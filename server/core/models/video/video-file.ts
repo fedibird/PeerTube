@@ -8,7 +8,7 @@ import {
   type VideoFileStreamType,
   VideoResolution
 } from '@peertube/peertube-models'
-import { logger } from '@server/helpers/logger.js'
+import { createLogger } from '@server/helpers/logger.js'
 import { extractVideo } from '@server/helpers/video.js'
 import { CONFIG } from '@server/initializers/config.js'
 import { buildRemoteUrl } from '@server/lib/activitypub/url.js'
@@ -16,17 +16,16 @@ import {
   buildObjectStorageHLSPrivateFileUrl,
   buildObjectStoragePublicFileUrl,
   buildObjectStorageWebVideoPrivateFileUrl,
-  generateHLSObjectStorageKey,
-  generateWebVideoObjectStorageKey
+  generateCommonFileObjectStorageKey,
+  generateHLSObjectStorageKey
 } from '@server/lib/object-storage/index.js'
-import { getFSTorrentFilePath } from '@server/lib/paths.js'
+import { buildCommonFileObjectStorageUrl, removeCommonFileObjectStorage } from '@server/lib/object-storage/common-files.js'
 import { getVideoFileMimeType } from '@server/lib/video-file.js'
 import { isVideoInPrivateDirectory } from '@server/lib/video-privacy.js'
 import { MStreamingPlaylistVideo, MVideo, MVideoWithHost, isStreamingPlaylist } from '@server/types/models/index.js'
 import { remove } from 'fs-extra/esm'
-import memoizee from 'memoizee'
 import { join } from 'path'
-import { FindOptions, Op, Transaction, WhereOptions } from 'sequelize'
+import { FindOptions, Op, QueryTypes, Transaction, WhereOptions } from 'sequelize'
 import {
   AllowNull,
   BelongsTo,
@@ -36,6 +35,7 @@ import {
   Default,
   DefaultScope,
   ForeignKey,
+  HasOne,
   Is,
   Scopes,
   Table,
@@ -45,15 +45,17 @@ import validator from 'validator'
 import {
   isVideoFPSResolutionValid,
   isVideoFileExtnameValid,
-  isVideoFileInfoHashValid,
   isVideoFileResolutionValid,
   isVideoFileSizeValid
 } from '../../helpers/custom-validators/videos.js'
-import { DOWNLOAD_PATHS, LAZY_STATIC_PATHS, MEMOIZE_LENGTH, MEMOIZE_TTL, STATIC_PATHS, WEBSERVER } from '../../initializers/constants.js'
-import { MVideoFile, MVideoFileStreamingPlaylistVideo, MVideoFileVideo } from '../../types/models/video/video-file.js'
+import { DOWNLOAD_PATHS, LAZY_STATIC_PATHS, STATIC_PATHS, WEBSERVER } from '../../initializers/constants.js'
+import { MVideoFile, MVideoFileInfoHash, MVideoFileStreamingPlaylistVideo, MVideoFileVideo } from '../../types/models/video/video-file.js'
 import { SequelizeModel, doesExist, parseAggregateResult, throwIfNotValid } from '../shared/index.js'
+import { VideoInfohashModel } from './video-infohash.js'
 import { VideoStreamingPlaylistModel } from './video-streaming-playlist.js'
 import { VideoModel } from './video.js'
+
+const logger = createLogger()
 
 export enum ScopeNames {
   WITH_VIDEO = 'WITH_VIDEO',
@@ -106,10 +108,6 @@ export enum ScopeNames {
 @Table({
   tableName: 'videoFile',
   indexes: [
-    {
-      fields: [ 'infoHash' ]
-    },
-
     {
       fields: [ 'torrentFilename' ],
       unique: true
@@ -170,11 +168,6 @@ export class VideoFileModel extends SequelizeModel<VideoFileModel> {
   @Column
   declare extname: string
 
-  @AllowNull(true)
-  @Is('VideoFileInfohash', value => throwIfNotValid(value, isVideoFileInfoHashValid, 'info hash', true))
-  @Column
-  declare infoHash: string
-
   @AllowNull(false)
   @Default(-1)
   @Is('VideoFileFPS', value => throwIfNotValid(value, isVideoFPSResolutionValid, 'fps'))
@@ -215,6 +208,12 @@ export class VideoFileModel extends SequelizeModel<VideoFileModel> {
   @Column
   declare torrentFilename: string
 
+  // object_storage.torrents can be enabled independently of the storage of the video file itself
+  // null when there is no torrent file (live files)
+  @AllowNull(true)
+  @Column
+  declare torrentStorage: FileStorageType
+
   @ForeignKey(() => VideoModel)
   @Column
   declare videoId: number
@@ -244,17 +243,13 @@ export class VideoFileModel extends SequelizeModel<VideoFileModel> {
   })
   declare VideoStreamingPlaylist: Awaited<VideoStreamingPlaylistModel>
 
-  static doesInfohashExistCached = memoizee(VideoFileModel.doesInfohashExist.bind(VideoFileModel), {
-    promise: true,
-    max: MEMOIZE_LENGTH.INFO_HASH_EXISTS,
-    maxAge: MEMOIZE_TTL.INFO_HASH_EXISTS
+  @HasOne(() => VideoInfohashModel, {
+    foreignKey: {
+      allowNull: true
+    },
+    onDelete: 'CASCADE'
   })
-
-  static doesInfohashExist (infoHash: string) {
-    const query = 'SELECT 1 FROM "videoFile" WHERE "infoHash" = $infoHash LIMIT 1'
-
-    return doesExist({ sequelize: this.sequelize, query, bind: { infoHash } })
-  }
+  declare InfoHash: Awaited<VideoInfohashModel>
 
   static async doesVideoExistForVideoFile (id: number, videoIdOrUUID: number | string) {
     const videoFile = await VideoFileModel.loadWithVideoOrPlaylist(id, videoIdOrUUID)
@@ -262,18 +257,44 @@ export class VideoFileModel extends SequelizeModel<VideoFileModel> {
     return !!videoFile
   }
 
-  static async doesOwnedTorrentFileExist (filename: string) {
+  static async doesOwnedTorrentFileExist (filename: string, storage: FileStorageType) {
     const query = 'SELECT 1 FROM "videoFile" ' +
-      'LEFT JOIN "video" "webvideo" ON "webvideo"."id" = "videoFile"."videoId" AND "webvideo"."remote" IS FALSE ' +
+      'LEFT JOIN "video" "webvideo" ON "webvideo"."id" = "videoFile"."videoId" AND "webvideo"."remote" = false ' +
       'LEFT JOIN "videoStreamingPlaylist" ON "videoStreamingPlaylist"."id" = "videoFile"."videoStreamingPlaylistId" ' +
-      'LEFT JOIN "video" "hlsVideo" ON "hlsVideo"."id" = "videoStreamingPlaylist"."videoId" AND "hlsVideo"."remote" IS FALSE ' +
-      'WHERE "torrentFilename" = $filename AND ("hlsVideo"."id" IS NOT NULL OR "webvideo"."id" IS NOT NULL) LIMIT 1'
+      'LEFT JOIN "video" "hlsVideo" ON "hlsVideo"."id" = "videoStreamingPlaylist"."videoId" AND "hlsVideo"."remote" = false ' +
+      'WHERE "torrentFilename" = $filename AND "torrentStorage" = $storage ' +
+      'AND ("hlsVideo"."id" IS NOT NULL OR "webvideo"."id" IS NOT NULL) LIMIT 1'
 
-    return doesExist({ sequelize: this.sequelize, query, bind: { filename } })
+    return doesExist({ sequelize: this.sequelize, query, bind: { filename, storage } })
+  }
+
+  static listOwnedWithTorrentBatch (options: {
+    lastId: number
+    batchSize: number
+  }): Promise<{ id: number, videoId: number | null, videoStreamingPlaylistId: number | null }[]> {
+    const query = 'SELECT "videoFile"."id", "videoFile"."videoId", "videoFile"."videoStreamingPlaylistId" FROM "videoFile" ' +
+      'LEFT JOIN "video" "webvideo" ON "webvideo"."id" = "videoFile"."videoId" AND "webvideo"."remote" = false ' +
+      'LEFT JOIN "videoStreamingPlaylist" ON "videoStreamingPlaylist"."id" = "videoFile"."videoStreamingPlaylistId" ' +
+      'LEFT JOIN "video" "hlsVideo" ON "hlsVideo"."id" = "videoStreamingPlaylist"."videoId" AND "hlsVideo"."remote" = false ' +
+      'WHERE "videoFile"."id" > $lastId AND "videoFile"."torrentFilename" IS NOT NULL ' +
+      'AND ("hlsVideo"."id" IS NOT NULL OR "webvideo"."id" IS NOT NULL) ' +
+      'ORDER BY "videoFile"."id" ASC LIMIT $batchSize'
+
+    return this.sequelize.query(query, { bind: options, type: QueryTypes.SELECT })
+  }
+
+  // Don't update a torrent that has been replaced or moved in the meantime
+  static async updateTorrentStorageIfUnchanged (filename: string, from: FileStorageType, to: FileStorageType) {
+    const [ affectedCount ] = await VideoFileModel.update(
+      { torrentStorage: to },
+      { where: { torrentFilename: filename, torrentStorage: from } }
+    )
+
+    return affectedCount !== 0
   }
 
   static async doesOwnedWebVideoFileExist (filename: string, storage: FileStorageType) {
-    const query = 'SELECT 1 FROM "videoFile" INNER JOIN "video" ON "video"."id" = "videoFile"."videoId" AND "video"."remote" IS FALSE ' +
+    const query = 'SELECT 1 FROM "videoFile" INNER JOIN "video" ON "video"."id" = "videoFile"."videoId" AND "video"."remote" = false ' +
       `WHERE "filename" = $filename AND "storage" = $storage LIMIT 1`
 
     return doesExist({ sequelize: this.sequelize, query, bind: { filename, storage } })
@@ -321,7 +342,7 @@ export class VideoFileModel extends SequelizeModel<VideoFileModel> {
     return VideoFileModel.scope(ScopeNames.WITH_VIDEO).findByPk<MVideoFileVideo>(id, { transaction })
   }
 
-  static loadWithVideoOrPlaylist (id: number, videoIdOrUUID: number | string) {
+  static loadWithVideoOrPlaylist (id: number, videoIdOrUUID: number | string): Promise<MVideoFileVideo | MVideoFileStreamingPlaylistVideo> {
     const whereVideo = validator.default.isUUID(videoIdOrUUID + '')
       ? { uuid: videoIdOrUUID }
       : { id: videoIdOrUUID }
@@ -344,7 +365,7 @@ export class VideoFileModel extends SequelizeModel<VideoFileModel> {
       })
   }
 
-  static listByStreamingPlaylist (streamingPlaylistId: number, transaction: Transaction) {
+  static listByStreamingPlaylist (streamingPlaylistId: number, transaction?: Transaction) {
     const query = {
       include: [
         {
@@ -419,7 +440,11 @@ export class VideoFileModel extends SequelizeModel<VideoFileModel> {
       ? await VideoFileModel.loadHLSFile({ ...baseFind, playlistId: videoFile.videoStreamingPlaylistId })
       : await VideoFileModel.loadWebVideoFile({ ...baseFind, videoId: videoFile.videoId })
 
-    if (!element) return videoFile.save({ transaction })
+    if (!element) {
+      videoFile.isNewRecord = true
+
+      return videoFile.save({ transaction })
+    }
 
     for (const k of Object.keys(videoFile.toJSON())) {
       element.set(k, videoFile[k])
@@ -467,7 +492,12 @@ export class VideoFileModel extends SequelizeModel<VideoFileModel> {
   }
 
   hasTorrent () {
-    return this.infoHash && this.torrentFilename
+    return !!this.torrentFilename
+  }
+
+  // A magnet URI also needs the infohash, which is not fetched by every video query
+  canBuildMagnetUri (this: MVideoFile): this is MVideoFileInfoHash {
+    return !!this.torrentFilename && !!(this as MVideoFileInfoHash).InfoHash
   }
 
   getVideoOrStreamingPlaylist (this: MVideoFileVideo | MVideoFileStreamingPlaylistVideo): MVideo | MStreamingPlaylistVideo {
@@ -530,7 +560,7 @@ export class VideoFileModel extends SequelizeModel<VideoFileModel> {
 
     return buildObjectStoragePublicFileUrl({
       bucket: CONFIG.OBJECT_STORAGE.WEB_VIDEOS,
-      key: generateWebVideoObjectStorageKey(this.filename)
+      key: generateCommonFileObjectStorageKey('web_videos', this.filename)
     })
   }
 
@@ -591,10 +621,15 @@ export class VideoFileModel extends SequelizeModel<VideoFileModel> {
     return this.torrentUrl
   }
 
-  // We proxify torrent requests so use a local URL
   getTorrentUrl () {
     if (!this.torrentFilename) return null
 
+    // Only local torrents can be stored in our object storage
+    if (this.torrentStorage === FileStorage.OBJECT_STORAGE) {
+      return buildCommonFileObjectStorageUrl('torrents', this.torrentFilename)
+    }
+
+    // We proxify remote torrent requests so use a local URL
     return WEBSERVER.URL + join(LAZY_STATIC_PATHS.TORRENTS, this.torrentFilename)
   }
 
@@ -607,7 +642,16 @@ export class VideoFileModel extends SequelizeModel<VideoFileModel> {
   removeTorrent () {
     if (!this.torrentFilename) return null
 
-    const torrentPath = getFSTorrentFilePath(this)
+    return VideoFileModel.removeTorrentFile(this.torrentFilename, this.torrentStorage)
+  }
+
+  static removeTorrentFile (filename: string, storage: FileStorageType) {
+    if (storage === FileStorage.OBJECT_STORAGE) {
+      return removeCommonFileObjectStorage('torrents', filename)
+        .catch(err => logger.warn('Cannot delete torrent %s in object storage.', filename, { err }))
+    }
+
+    const torrentPath = join(CONFIG.STORAGE.TORRENTS_DIR, filename)
     return remove(torrentPath)
       .catch(err => logger.warn('Cannot delete torrent %s.', torrentPath, { err }))
   }

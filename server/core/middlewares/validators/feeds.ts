@@ -2,7 +2,14 @@ import { HttpStatusCode, VideoPlaylistPrivacy } from '@peertube/peertube-models'
 import express from 'express'
 import { param, query } from 'express-validator'
 import { isValidRSSFeed } from '../../helpers/custom-validators/feeds.js'
-import { exists, isIdOrUUIDValid, isIdValid, toCompleteUUID } from '../../helpers/custom-validators/misc.js'
+import {
+  exists,
+  isBooleanValid,
+  isIdOrUUIDValid,
+  isIdValid,
+  toBooleanOrNull,
+  toCompleteUUID
+} from '../../helpers/custom-validators/misc.js'
 import {
   areValidationErrors,
   checkCanSeeVideo,
@@ -10,9 +17,9 @@ import {
   doesAccountIdExist,
   doesChannelHandleExist,
   doesChannelIdExist,
-  doesVideoPlaylistExist,
   doesUserFeedTokenCorrespond,
-  doesVideoExist
+  doesVideoExist,
+  doesVideoPlaylistExist
 } from './shared/index.js'
 
 export const feedsFormatValidator = [
@@ -49,6 +56,12 @@ export function setFeedFormatContentType (req: express.Request, res: express.Res
 
 export function setFeedPodcastContentType (req: express.Request, res: express.Response, next: express.NextFunction) {
   const acceptableContentTypes = [ 'application/rss+xml', 'application/xml', 'text/xml' ]
+
+  return feedContentTypeResponse(req, res, next, acceptableContentTypes)
+}
+
+export function setFeedPodcastChaptersContentType (req: express.Request, res: express.Response, next: express.NextFunction) {
+  const acceptableContentTypes = [ 'application/json+chapters', 'application/json' ]
 
   return feedContentTypeResponse(req, res, next, acceptableContentTypes)
 }
@@ -116,6 +129,11 @@ export const videoFeedsPodcastValidator = [
     .customSanitizer(toCompleteUUID)
     .custom(isIdOrUUIDValid),
 
+  query('enclosurePreference')
+    .optional()
+    .isIn([ 'video', 'audio', 'm3u8' ])
+    .withMessage('Should have a valid enclosurePreference (video, audio, or m3u8)'),
+
   async (req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (areValidationErrors(req, res)) return
 
@@ -156,6 +174,21 @@ export const videoFeedsPodcastValidator = [
   }
 ]
 
+export const videoFeedsPodcastChaptersValidator = [
+  query('videoId')
+    .customSanitizer(toCompleteUUID)
+    .custom(isIdOrUUIDValid),
+
+  async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (areValidationErrors(req, res)) return
+
+    if (!await doesVideoExist(req.query.videoId, res, 'with-blacklist')) return
+    if (!await checkCanSeeVideo({ req, res, paramId: req.query.videoId, video: res.locals.videoWithBlacklist })) return
+
+    return next()
+  }
+]
+
 // ---------------------------------------------------------------------------
 
 export const videoSubscriptionFeedsValidator = [
@@ -180,6 +213,18 @@ export const videoCommentsFeedsValidator = [
     .optional()
     .customSanitizer(toCompleteUUID)
     .custom(isIdOrUUIDValid),
+
+  query('isLocal')
+    .optional()
+    .customSanitizer(toBooleanOrNull)
+    .custom(isBooleanValid)
+    .withMessage('Should have a valid isLocal boolean'),
+
+  query('onLocalVideo')
+    .optional()
+    .customSanitizer(toBooleanOrNull)
+    .custom(isBooleanValid)
+    .withMessage('Should have a valid onLocalVideo boolean'),
 
   async (req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (areValidationErrors(req, res)) return

@@ -1,6 +1,5 @@
 /* oxlint-disable @typescript-eslint/no-unused-expressions,@typescript-eslint/require-await */
 
-import { expect } from 'chai'
 import { HttpStatusCode } from '@peertube/peertube-models'
 import {
   cleanupTests,
@@ -11,6 +10,8 @@ import {
   setAccessTokensToServers,
   waitJobs
 } from '@peertube/peertube-server-commands'
+import { expect } from 'chai'
+import { hostname } from 'os'
 
 describe('Test logs', function () {
   let server: PeerTubeServer
@@ -94,7 +95,7 @@ describe('Test logs', function () {
     it('Should filter by tag', async function () {
       const now = new Date()
 
-      const { uuid } = await server.videos.upload({ attributes: { name: 'video 6' } })
+      const { uuid, shortUUID } = await server.videos.upload({ attributes: { name: 'video 6' } })
       await waitJobs([ server ])
 
       {
@@ -102,14 +103,60 @@ describe('Test logs', function () {
         expect(body).to.have.lengthOf(0)
       }
 
-      {
-        const body = await logsCommand.getLogs({ startDate: now, level: 'debug', tagsOneOf: [ uuid ] })
+      for (const tag of [ uuid, shortUUID ]) {
+        const body = await logsCommand.getLogs({ startDate: now, level: 'debug', tagsOneOf: [ tag ] })
         expect(body).to.not.have.lengthOf(0)
 
         for (const line of body) {
           expect(line.tags).to.contain(uuid)
         }
       }
+    })
+
+    it('Should tag logs with the process role and host', async function () {
+      const now = new Date()
+
+      await server.videos.upload({ attributes: { name: 'video process tags' } })
+      await waitJobs([ server ])
+
+      const hostTag = hostname() + ':' + server.port
+
+      {
+        const body = await logsCommand.getLogs({ startDate: now, level: 'debug' })
+        expect(body).to.not.have.lengthOf(0)
+
+        for (const line of body) {
+          expect(line.tags).to.include.members([ 'primary', hostTag ])
+        }
+      }
+
+      {
+        const body = await logsCommand.getLogs({ startDate: now, level: 'debug', tagsOneOf: [ hostTag ] })
+        expect(body).to.not.have.lengthOf(0)
+      }
+    })
+
+    it('Should tag transcoding job logs with the video uuid', async function () {
+      this.timeout(60000)
+
+      await server.config.enableMinimumTranscoding()
+
+      const now = new Date()
+
+      const { uuid } = await server.videos.upload({ attributes: { name: 'video 6b' } })
+      await waitJobs([ server ])
+
+      const body = await logsCommand.getLogs({ startDate: now, level: 'debug', tagsOneOf: [ uuid ] })
+      const logsString = JSON.stringify(body)
+
+      expect(body).to.not.have.lengthOf(0)
+      expect(logsString.includes('Processing transcoding job')).to.be.true
+
+      for (const line of body) {
+        expect(line.tags).to.contain(uuid)
+      }
+
+      await server.config.disableTranscoding()
     })
 
     it('Should log ping/HTTP requests', async function () {
@@ -141,58 +188,6 @@ describe('Test logs', function () {
 
       expect(logsString.includes('/api/v1/ping')).to.be.false
       expect(logsString.includes(' HTTP/1.1"')).to.be.false
-    })
-  })
-
-  describe('With the audit log', function () {
-    it('Should get logs with a start date', async function () {
-      this.timeout(60000)
-
-      await server.videos.upload({ attributes: { name: 'video 7' } })
-      await waitJobs([ server ])
-
-      const now = new Date()
-
-      await server.videos.upload({ attributes: { name: 'video 8' } })
-      await waitJobs([ server ])
-
-      const body = await logsCommand.getAuditLogs({ startDate: now })
-      const logsString = JSON.stringify(body)
-
-      expect(logsString.includes('video 7')).to.be.false
-      expect(logsString.includes('video 8')).to.be.true
-
-      expect(body).to.have.lengthOf(1)
-
-      const item = body[0]
-
-      const message = JSON.parse(item.message)
-      expect(message.domain).to.equal('videos')
-      expect(message.action).to.equal('create')
-    })
-
-    it('Should get logs with an end date', async function () {
-      this.timeout(60000)
-
-      await server.videos.upload({ attributes: { name: 'video 9' } })
-      await waitJobs([ server ])
-
-      const now1 = new Date()
-
-      await server.videos.upload({ attributes: { name: 'video 10' } })
-      await waitJobs([ server ])
-
-      const now2 = new Date()
-
-      await server.videos.upload({ attributes: { name: 'video 11' } })
-      await waitJobs([ server ])
-
-      const body = await logsCommand.getAuditLogs({ startDate: now1, endDate: now2 })
-      const logsString = JSON.stringify(body)
-
-      expect(logsString.includes('video 9')).to.be.false
-      expect(logsString.includes('video 10')).to.be.true
-      expect(logsString.includes('video 11')).to.be.false
     })
   })
 

@@ -1,7 +1,7 @@
 /* oxlint-disable @typescript-eslint/no-unused-expressions,@typescript-eslint/require-await */
 
 import { omit } from '@peertube/peertube-core-utils'
-import { HttpStatusCode, NSFWFlag, VideoCommentPolicy, VideoImportCreate, VideoPrivacy } from '@peertube/peertube-models'
+import { HttpStatusCode, NSFWFlag, VideoCommentPolicy, VideoImportCreate, VideoImportState, VideoPrivacy } from '@peertube/peertube-models'
 import { buildAbsoluteFixturePath } from '@peertube/peertube-node-utils'
 import {
   PeerTubeServer,
@@ -80,8 +80,36 @@ describe('Test video imports API validator', function () {
       })
     })
 
+    it('Should fail with an invalid stateOneOf', async function () {
+      await makeGetRequest({
+        url: server.url,
+        path: myPath,
+        query: { stateOneOf: 'invalid' },
+        token: server.accessToken
+      })
+    })
+
+    it('Should fail with an invalid stateOneOf array', async function () {
+      await makeGetRequest({
+        url: server.url,
+        path: myPath,
+        query: { stateOneOf: [ 42 ] },
+        token: server.accessToken
+      })
+    })
+
     it('Should succeed with the correct parameters', async function () {
       await makeGetRequest({ url: server.url, path: myPath, expectedStatus: HttpStatusCode.OK_200, token: server.accessToken })
+    })
+
+    it('Should succeed with a valid stateOneOf param', async function () {
+      await makeGetRequest({
+        url: server.url,
+        path: myPath,
+        query: { stateOneOf: [ VideoImportState.PENDING, VideoImportState.SUCCESS ] },
+        expectedStatus: HttpStatusCode.OK_200,
+        token: server.accessToken
+      })
     })
   })
 
@@ -504,6 +532,7 @@ describe('Test video imports API validator', function () {
     let sqlCommand: SQLCommand
     let importId: number
     let successId: number
+    let cancelledId: number
 
     before(async function () {
       this.timeout(60000)
@@ -524,6 +553,16 @@ describe('Test video imports API validator', function () {
         const res = await server.videoImports.quickImport({ name: 'Success', targetUrl: FIXTURE_URLS.goodVideo })
         successId = res.id
       }
+
+      await server.jobs.pauseJobQueue()
+
+      {
+        const res = await server.videoImports.quickImport({ name: 'To retry from cancel', targetUrl: FIXTURE_URLS.goodVideo })
+        cancelledId = res.id
+      }
+
+      await server.videoImports.cancel({ importId: cancelledId })
+      await server.jobs.resumeJobQueue()
 
       await waitJobs([ server ])
     })
@@ -550,6 +589,12 @@ describe('Test video imports API validator', function () {
       await server.videoImports.retry({ importId: successId, expectedStatus: HttpStatusCode.BAD_REQUEST_400 })
     })
 
+    it('Should succeed to retry a cancelled import', async function () {
+      this.timeout(60000)
+
+      await server.videoImports.retry({ importId: cancelledId, token: editorToken })
+    })
+
     it('Should succeed to retry', async function () {
       await server.videoImports.retry({ importId, token: editorToken })
     })
@@ -563,6 +608,98 @@ describe('Test video imports API validator', function () {
     })
 
     after(async function () {
+      await sqlCommand?.cleanup()
+    })
+  })
+
+  describe('Retrying a video import by video', function () {
+    let sqlCommand: SQLCommand
+    let userImportId: number
+    let userVideoUUID: string
+    let successVideoUUID: string
+    let uploadedVideoUUID: string
+
+    before(async function () {
+      this.timeout(60000)
+
+      sqlCommand = new SQLCommand(server)
+
+      await server.jobs.pauseJobQueue()
+
+      {
+        const res = await server.videoImports.quickImport({
+          name: 'User to retry',
+          targetUrl: FIXTURE_URLS.goodVideo,
+          token: userAccessToken
+        })
+        userImportId = res.id
+        userVideoUUID = res.video.uuid
+      }
+
+      await sqlCommand.setImportUrl(userImportId, FIXTURE_URLS.badVideo)
+      await server.jobs.resumeJobQueue()
+
+      {
+        const res = await server.videoImports.quickImport({ name: 'Success by video', targetUrl: FIXTURE_URLS.goodVideo })
+        successVideoUUID = res.video.uuid
+      }
+
+      {
+        const res = await server.videos.quickUpload({ name: 'Not imported' })
+        uploadedVideoUUID = res.uuid
+      }
+
+      await waitJobs([ server ])
+    })
+
+    it('Should fail with an invalid video id', async function () {
+      await server.videoImports.retryByVideo({ videoId: 'artyom', expectedStatus: HttpStatusCode.BAD_REQUEST_400 })
+    })
+
+    it('Should fail with an unknown video', async function () {
+      await server.videoImports.retryByVideo({ videoId: 424242, expectedStatus: HttpStatusCode.NOT_FOUND_404 })
+    })
+
+    it('Should fail with a video that has not been imported', async function () {
+      await server.videoImports.retryByVideo({ videoId: uploadedVideoUUID, expectedStatus: HttpStatusCode.NOT_FOUND_404 })
+    })
+
+    it('Should fail without token', async function () {
+      await server.videoImports.retryByVideo({ videoId: userVideoUUID, token: null, expectedStatus: HttpStatusCode.UNAUTHORIZED_401 })
+    })
+
+    it('Should fail with another user token', async function () {
+      await server.videoImports.retryByVideo({ videoId: userVideoUUID, token: editorToken, expectedStatus: HttpStatusCode.FORBIDDEN_403 })
+    })
+
+    it('Should fail with non failed import', async function () {
+      await server.videoImports.retryByVideo({ videoId: successVideoUUID, expectedStatus: HttpStatusCode.BAD_REQUEST_400 })
+    })
+
+    it('Should fail to retry as the owner when the maximum number of attempts has been reached', async function () {
+      await sqlCommand.setImportAttempts(userImportId, 1000)
+
+      await server.videoImports.retryByVideo({
+        videoId: userVideoUUID,
+        token: userAccessToken,
+        expectedStatus: HttpStatusCode.BAD_REQUEST_400
+      })
+      await server.videoImports.retry({ importId: userImportId, token: userAccessToken, expectedStatus: HttpStatusCode.BAD_REQUEST_400 })
+    })
+
+    it('Should succeed to retry another user import as admin even if the maximum number of attempts has been reached', async function () {
+      await server.videoImports.retryByVideo({ videoId: userVideoUUID })
+    })
+
+    it('Should succeed to retry as the owner', async function () {
+      await waitJobs([ server ])
+      await sqlCommand.setImportAttempts(userImportId, 1)
+
+      await server.videoImports.retryByVideo({ videoId: userVideoUUID, token: userAccessToken })
+    })
+
+    after(async function () {
+      await waitJobs([ server ])
       await sqlCommand?.cleanup()
     })
   })

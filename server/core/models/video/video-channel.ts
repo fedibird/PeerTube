@@ -1,10 +1,18 @@
-import { ActivityPubActor, ActivityUrlObject, VideoChannel, VideoChannelSummary, VideoPrivacy } from '@peertube/peertube-models'
+import { forceNumber } from '@peertube/peertube-core-utils'
+import {
+  ActivityPubActor,
+  ActivityUrlObject,
+  VIDEO_CHANNEL_STATS_DAYS_DEFAULT,
+  VideoChannel,
+  VideoChannelSummary,
+  VideoPrivacy
+} from '@peertube/peertube-models'
 import { AttributesOnly } from '@peertube/peertube-typescript-utils'
 import { CONFIG } from '@server/initializers/config.js'
 import { getLocalActorPlayerSettingsActivityPubUrl } from '@server/lib/activitypub/url.js'
 import { InternalEventEmitter } from '@server/lib/internal-event-emitter.js'
 import { MAccountIdHost } from '@server/types/models/index.js'
-import { FindOptions, Includeable, literal, Op, QueryTypes, Transaction } from 'sequelize'
+import { FindOptions, Includeable, literal, Op, QueryTypes, Transaction, WhereOptions } from 'sequelize'
 import {
   AfterCreate,
   AfterDestroy,
@@ -28,6 +36,7 @@ import {
 import {
   isVideoChannelDescriptionValid,
   isVideoChannelDisplayNameValid,
+  isVideoChannelPublicEmailValid,
   isVideoChannelSupportValid
 } from '../../helpers/custom-validators/video-channels.js'
 import { CONSTRAINTS_FIELDS, WEBSERVER } from '../../initializers/constants.js'
@@ -42,11 +51,11 @@ import {
   MChannelSummaryFormattable,
   type MChannel
 } from '../../types/models/video/index.js'
-import { AccountModel, ScopeNames as AccountModelScopeNames, SummaryOptions as AccountSummaryOptions } from '../account/account.js'
+import { AccountModel, ScopeNames as AccountModelScopeNames } from '../account/account.js'
 import { ActorImageModel } from '../actor/actor-image.js'
 import { ActorModel, actorSummaryAttributes } from '../actor/actor.js'
 import { ServerModel, serverSummaryAttributes } from '../server/server.js'
-import { buildSQLAttributes, buildTrigramSearchIndex, getSort, SequelizeModel, setAsUpdated, throwIfNotValid } from '../shared/index.js'
+import { buildSQLAttributes, buildTrigramSearchIndex, SequelizeModel, setAsUpdated, throwIfNotValid } from '../shared/index.js'
 import { ListVideoChannelsOptions, VideoChannelListQueryBuilder } from './sql/channel/video-channel-list-query-builder.js'
 import { VideoChannelCollaboratorModel } from './video-channel-collaborator.js'
 import { VideoPlaylistModel } from './video-playlist.js'
@@ -105,7 +114,7 @@ export type SummaryOptions = {
     if (options.withAccount === true) {
       include.push({
         model: AccountModel.scope({
-          method: [ AccountModelScopeNames.SUMMARY, { withAccountBlockerIds: options.withAccountBlockerIds } as AccountSummaryOptions ]
+          method: [ AccountModelScopeNames.SUMMARY, { withAccountBlockerIds: options.withAccountBlockerIds } ]
         }),
         required: true
       })
@@ -175,6 +184,12 @@ export class VideoChannelModel extends SequelizeModel<VideoChannelModel> {
   @Is('VideoChannelSupport', value => throwIfNotValid(value, isVideoChannelSupportValid, 'support', true))
   @Column(DataType.STRING(CONSTRAINTS_FIELDS.VIDEO_CHANNELS.SUPPORT.max))
   declare support: string
+
+  @AllowNull(true)
+  @Default(null)
+  @Is('VideoChannelPublicEmail', value => throwIfNotValid(value, isVideoChannelPublicEmailValid, 'publicEmail', true))
+  @Column(DataType.STRING(400))
+  declare publicEmail: string
 
   @CreatedAt
   declare createdAt: Date
@@ -328,12 +343,12 @@ export class VideoChannelModel extends SequelizeModel<VideoChannelModel> {
   static async getChannelQuota (channelId: number) {
     const webVideoFiles = 'SELECT "videoFile"."size" AS "size", "video"."id" AS "videoId" FROM "videoFile" ' +
       'INNER JOIN "video" ON "videoFile"."videoId" = "video"."id" ' +
-      'AND "video"."isLive" IS FALSE AND "video"."channelId" = $channelId'
+      'AND "video"."isLive" = false AND "video"."channelId" = $channelId'
 
     const hlsFiles = 'SELECT "videoFile"."size" AS "size", "video"."id" AS "videoId" FROM "videoFile" ' +
       'INNER JOIN "videoStreamingPlaylist" ON "videoFile"."videoStreamingPlaylistId" = "videoStreamingPlaylist".id ' +
       'INNER JOIN "video" ON "videoStreamingPlaylist"."videoId" = "video"."id" ' +
-      'AND "video"."isLive" IS FALSE AND "video"."channelId" = $channelId'
+      'AND "video"."isLive" = false AND "video"."channelId" = $channelId'
 
     const sql = 'SELECT COALESCE(SUM("size"), 0) AS "total" ' +
       'FROM (' +
@@ -354,14 +369,51 @@ export class VideoChannelModel extends SequelizeModel<VideoChannelModel> {
 
   // ---------------------------------------------------------------------------
 
-  static listLocalsForSitemap (sort: string): Promise<MChannelHost[]> {
-    const query = {
-      attributes: [],
-      offset: 0,
-      order: getSort(sort),
+  static listLocalsForSitemap (idRange: { min: number, max: number }): Promise<MChannelHost[]> {
+    return VideoChannelModel
+      .unscoped()
+      .findAll({
+        ...this.buildLocalsForSitemapQuery({ actorAttributes: [ 'preferredUsername', 'serverId' ], idRange }),
+
+        attributes: [ 'updatedAt' ],
+        order: [ [ 'id', 'ASC' ] ]
+      })
+  }
+
+  static async listLocalSitemapPages (idsPerPage: number): Promise<{ page: number, lastUpdatedAt: Date }[]> {
+    const rows = await VideoChannelModel
+      .unscoped()
+      .findAll<any>({
+        ...this.buildLocalsForSitemapQuery({ actorAttributes: [] }),
+
+        attributes: [
+          [ literal(`("VideoChannelModel"."id" - 1) / ${forceNumber(idsPerPage)} + 1`), 'page' ],
+          [ literal('MAX("VideoChannelModel"."updatedAt")'), 'lastUpdatedAt' ]
+        ],
+        group: 'page',
+        order: [ literal('"page" ASC') ],
+        raw: true
+      })
+
+    return rows.map(r => ({ page: forceNumber(r.page), lastUpdatedAt: new Date(r.lastUpdatedAt) }))
+  }
+
+  private static buildLocalsForSitemapQuery (options: {
+    actorAttributes: string[]
+    idRange?: { min: number, max: number }
+  }) {
+    const and: WhereOptions[] = [
+      literal(`EXISTS (SELECT 1 FROM "video" WHERE "privacy" = ${VideoPrivacy.PUBLIC} AND "channelId" = "VideoChannelModel"."id")`)
+    ]
+
+    if (options.idRange) {
+      and.push({ id: { [Op.between]: [ options.idRange.min, options.idRange.max ] } })
+    }
+
+    return {
       include: [
         {
-          attributes: [ 'preferredUsername', 'serverId' ],
+          attributes: options.actorAttributes,
           model: ActorModel.unscoped(),
           where: {
             serverId: null
@@ -369,15 +421,9 @@ export class VideoChannelModel extends SequelizeModel<VideoChannelModel> {
         }
       ],
       where: {
-        [Op.and]: [
-          literal(`EXISTS (SELECT 1 FROM "video" WHERE "privacy" = ${VideoPrivacy.PUBLIC} AND "channelId" = "VideoChannelModel"."id")`)
-        ]
+        [Op.and]: and
       }
     }
-
-    return VideoChannelModel
-      .unscoped()
-      .findAll(query)
   }
 
   // ---------------------------------------------------------------------------
@@ -394,10 +440,11 @@ export class VideoChannelModel extends SequelizeModel<VideoChannelModel> {
   static listByAccountForAPI (
     options: Pick<ListVideoChannelsOptions, 'accountId' | 'includeCollaborations' | 'search' | 'start' | 'count' | 'sort'> & {
       withStats?: boolean
+      statsDays?: number
     }
   ) {
     const listOptions = options.withStats
-      ? { ...options, statsDaysPrior: 30 }
+      ? { ...options, statsDaysPrior: options.statsDays ?? VIDEO_CHANNEL_STATS_DAYS_DEFAULT }
       : options
 
     return this.listForApi(listOptions)
@@ -435,8 +482,9 @@ export class VideoChannelModel extends SequelizeModel<VideoChannelModel> {
       .findByPk(id, { transaction })
   }
 
-  static loadByUrlAndPopulateAccount (url: string): Promise<MChannelBannerAccountDefault> {
+  static loadByUrlAndPopulateAccount (url: string, transaction?: Transaction): Promise<MChannelBannerAccountDefault> {
     const query = {
+      transaction,
       include: [
         {
           model: ActorModel,
@@ -542,6 +590,7 @@ export class VideoChannelModel extends SequelizeModel<VideoChannelModel> {
   toFormattedJSON (this: MChannelFormattable): VideoChannel {
     const viewsPerDayString = this.get('viewsPerDay') as string
     const videosCount = this.get('videosCount') as number
+    const viewsGroupInterval = this.get('viewsGroupInterval') as VideoChannel['viewsGroupInterval']
 
     let viewsPerDay: { date: Date, views: number }[]
 
@@ -565,6 +614,7 @@ export class VideoChannelModel extends SequelizeModel<VideoChannelModel> {
       displayName: this.getDisplayName(),
       description: this.description,
       support: this.support,
+      publicEmail: this.publicEmail,
       isLocal: this.Actor.isLocal(),
       updatedAt: this.updatedAt,
 
@@ -572,6 +622,7 @@ export class VideoChannelModel extends SequelizeModel<VideoChannelModel> {
 
       videosCount,
       viewsPerDay,
+      viewsGroupInterval,
       totalViews,
 
       avatars: actor.avatars
@@ -611,6 +662,9 @@ export class VideoChannelModel extends SequelizeModel<VideoChannelModel> {
       summary: this.description,
       support: this.support,
       postingRestrictedToMods: true,
+
+      email: this.publicEmail,
+
       attributedTo: [
         this.Account.Actor.url
       ]

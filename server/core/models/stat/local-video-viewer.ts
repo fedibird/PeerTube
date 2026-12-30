@@ -108,7 +108,7 @@ export class LocalVideoViewerModel extends SequelizeModel<LocalVideoViewerModel>
     })
   }
 
-  static loadFullById (id: number): Promise<MLocalVideoViewerWithWatchSections> {
+  static loadFullByUrl (url: string): Promise<MLocalVideoViewerWithWatchSections> {
     return this.findOne({
       include: [
         {
@@ -121,7 +121,7 @@ export class LocalVideoViewerModel extends SequelizeModel<LocalVideoViewerModel>
         }
       ],
       where: {
-        id
+        url
       }
     })
   }
@@ -392,7 +392,7 @@ export class LocalVideoViewerModel extends SequelizeModel<LocalVideoViewerModel>
     }
 
     const queryOptions: QueryOptionsWithType<QueryTypes.SELECT> = {
-      type: QueryTypes.SELECT as QueryTypes.SELECT,
+      type: QueryTypes.SELECT,
       replacements: { videoId, startDate, endDate }
     }
 

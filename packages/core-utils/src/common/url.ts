@@ -1,7 +1,7 @@
 import { Video, VideoPlaylist } from '@peertube/peertube-models'
 import { secondsToTime } from './date.js'
 
-function addQueryParams (url: string, params: { [ id: string ]: string }, baseUrl?: string) {
+function addQueryParams (url: string, params: { [id: string]: string }, baseUrl?: string) {
   const objUrl = new URL(url, baseUrl)
 
   for (const key of Object.keys(params)) {
@@ -19,8 +19,34 @@ function removeQueryParams (url: string, baseUrl?: string) {
   return objUrl.toString()
 }
 
+// Hide the secrets of object storage pre-signed URLs (S3 signature v4) in a text (logs...)
+function redactSignedUrls (text: string) {
+  if (!text) return text
+
+  return text.replace(/(X-Amz-(?:Signature|Credential|Security-Token)=)[^&\s'"]+/gi, '$1REDACTED')
+}
+
+function redactRTMPStreamKeys (text: string) {
+  if (!text) return text
+
+  return text.replace(/(rtmps?:\/\/[^/\s'"]+\/[^/\s'"]+\/)[^\s'"?/:]+/gi, '$1REDACTED')
+}
+
+// Hide the credentials of URLs (user:password@host, of proxies...)
+function redactUrlCredentials (text: string) {
+  if (!text) return text
+
+  // Greedy so a password containing an unencoded "@" is entirely hidden: the host cannot contain one
+  // Quotes are allowed (including shell escaped ones in commands), but not "/", "?", "#" or whitespace
+  return text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]+@/gi, '$1REDACTED@')
+}
+
+function redactUrlSecrets (text: string) {
+  return redactUrlCredentials(redactRTMPStreamKeys(redactSignedUrls(text)))
+}
+
 function queryParamsToObject (entries: URLSearchParams) {
-  const result: { [ id: string ]: string | number | boolean } = {}
+  const result: { [id: string]: string | number | boolean } = {}
 
   for (const [ key, value ] of entries) {
     result[key] = value
@@ -157,30 +183,30 @@ function decoratePlaylistLink (options: {
 
 export {
   addQueryParams,
-  removeQueryParams,
-  queryParamsToObject,
-
   buildDownloadFilesUrl,
-
-  buildPlaylistLink,
-  buildVideoLink,
-
-  buildVideoWatchPath,
-  buildPlaylistWatchPath,
-
-  buildPlaylistEmbedPath,
-  buildVideoEmbedPath,
-
   buildPlaylistEmbedLink,
+  buildPlaylistEmbedPath,
+  buildPlaylistLink,
+  buildPlaylistWatchPath,
   buildVideoEmbedLink,
-
+  buildVideoEmbedPath,
+  buildVideoLink,
+  buildVideoWatchPath,
+  decoratePlaylistLink,
   decorateVideoLink,
-  decoratePlaylistLink
+  queryParamsToObject,
+  redactRTMPStreamKeys,
+  redactSignedUrls,
+  redactUrlCredentials,
+  redactUrlSecrets,
+  removeQueryParams
 }
 
 function buildUrl (url: string, params: URLSearchParams) {
   let hasParams = false
-  params.forEach(() => { hasParams = true })
+  params.forEach(() => {
+    hasParams = true
+  })
 
   if (hasParams) return url + '?' + params.toString()
 

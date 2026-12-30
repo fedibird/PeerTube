@@ -1,5 +1,6 @@
 import { CommonModule } from '@angular/common'
-import { Component, OnDestroy, OnInit, booleanAttribute, inject, input, output } from '@angular/core'
+import { ChangeDetectionStrategy, Component, DestroyRef, OnInit, booleanAttribute, inject, input, output } from '@angular/core'
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop'
 import { ActivatedRoute } from '@angular/router'
 import {
   ComponentPagination,
@@ -16,7 +17,7 @@ import { GlobalIconComponent, GlobalIconName } from '@app/shared/shared-icons/gl
 import { ResultList, VideoSortField } from '@peertube/peertube-models'
 import { logger } from '@root-helpers/logger'
 import debug from 'debug'
-import { Observable, Subject, Subscription, forkJoin, fromEvent, of } from 'rxjs'
+import { Observable, Subject, forkJoin, fromEvent, of } from 'rxjs'
 import { concatMap, debounceTime, map, switchMap } from 'rxjs/operators'
 import { ButtonComponent } from '../shared-main/buttons/button.component'
 import { InfiniteScrollerDirective } from '../shared-main/common/infinite-scroller.directive'
@@ -39,6 +40,7 @@ export type HeaderAction = {
   selector: 'my-videos-list',
   templateUrl: './videos-list.component.html',
   styleUrls: [ './videos-list.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     CommonModule,
     ButtonComponent,
@@ -50,7 +52,8 @@ export type HeaderAction = {
     DateGroupLabelComponent
   ]
 })
-export class VideosListComponent implements OnInit, OnDestroy {
+export class VideosListComponent implements OnInit {
+  private destroyRef = inject(DestroyRef)
   private notifier = inject(Notifier)
   private userService = inject(UserService)
   private route = inject(ActivatedRoute)
@@ -112,10 +115,6 @@ export class VideosListComponent implements OnInit, OnDestroy {
     [GroupDate.OLDER]: $localize`Older videos`
   }
 
-  private routeSub: Subscription
-  private userSub: Subscription
-  private resizeSub: Subscription
-
   private pagination: ComponentPagination = {
     currentPage: 1,
     itemsPerPage: 25,
@@ -130,8 +129,6 @@ export class VideosListComponent implements OnInit, OnDestroy {
     obsHighlightedLives: Observable<Pick<ResultList<Video>, 'data'>>
   }>()
 
-  private alreadyDoneSearch = false
-
   ngOnInit () {
     this.displayOptions.by = this.displayBy()
     this.displayOptions.avatar = this.displayBy()
@@ -144,13 +141,17 @@ export class VideosListComponent implements OnInit, OnDestroy {
 
     this.filters = new VideoFilters(this.defaultSort(), this.defaultScope(), hiddenFilters)
 
-    this.resizeSub = fromEvent(window, 'resize')
-      .pipe(debounceTime(500))
+    fromEvent(window, 'resize')
+      .pipe(
+        takeUntilDestroyed(this.destroyRef),
+        debounceTime(500)
+      )
       .subscribe(() => this.calcPageSizes())
 
     this.calcPageSizes()
 
     this.userService.getAnonymousOrLoggedUser()
+      .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe(user => {
         this.user = user
 
@@ -185,14 +186,15 @@ export class VideosListComponent implements OnInit, OnDestroy {
       })
   }
 
-  ngOnDestroy () {
-    if (this.resizeSub) this.resizeSub.unsubscribe()
-    if (this.routeSub) this.routeSub.unsubscribe()
-    if (this.userSub) this.userSub.unsubscribe()
-  }
-
   videoById (_index: number, video: Video) {
     return video.id
+  }
+
+  // The "Videos" section title is only rendered when a "Lives" section precedes it, so don't introduce a heading level gap otherwise
+  getVideosHeadingLevel () {
+    return this.highlightedLives.length !== 0
+      ? 3
+      : 2
   }
 
   onNearOfBottom () {
@@ -281,8 +283,11 @@ export class VideosListComponent implements OnInit, OnDestroy {
 
   private loadUserSettings (user: User) {
     this.filters.setNSFWPolicy(user)
+    this.filters.setAIUsagesHidden(user)
 
     this.filters.setDefaultLanguages(user.videoLanguages)
+    this.filters.setDefaultCategories(user.videoCategories)
+    this.filters.setDefaultLive(user.videoLive)
   }
 
   private reloadSyndicationItems () {
@@ -305,39 +310,42 @@ export class VideosListComponent implements OnInit, OnDestroy {
   }
 
   private subscribeToAnonymousUpdate () {
-    this.userSub = this.userService.listenAnonymousUpdate()
-      .pipe(switchMap(() => this.userService.getAnonymousOrLoggedUser()))
+    this.userService.listenAnonymousUpdate()
+      .pipe(
+        takeUntilDestroyed(this.destroyRef),
+        switchMap(() => this.userService.getAnonymousOrLoggedUser())
+      )
       .subscribe(user => {
         debugLogger('User changed', { user })
 
         this.user = user
 
+        let filtersChanged = false
+
         if (this.loadUserVideoPreferences()) {
           this.loadUserSettings(user)
+
+          // Apply new default values, URL query params still have priority
+          filtersChanged = this.filters.load(this.route.snapshot.queryParams)
         }
 
-        if (this.hasDoneFirstQuery) {
+        // Videos are reloaded by the filters change callback if needed
+        if (this.hasDoneFirstQuery && !filtersChanged) {
           this.reloadVideos()
         }
       })
   }
 
   private subscribeToQueryParamsChange () {
-    this.routeSub = this.route.queryParams.subscribe(params => {
-      if (Object.keys(params).length === 0 && !this.filters.hasBeenCustomizedByUser()) return
+    this.route.queryParams
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe(params => {
+        if (Object.keys(params).length === 0 && !this.filters.hasBeenCustomizedByUser()) return
 
-      let search = params.search
+        debugLogger('Query params changed', params)
 
-      if (search) {
-        this.alreadyDoneSearch = true
-      } else if (this.alreadyDoneSearch) {
-        search = ''
-      }
-
-      debugLogger('Query params changed', params)
-
-      this.filters.load(params)
-    })
+        this.filters.load(params)
+      })
   }
 
   private subscribeToVideoRequests () {
@@ -383,14 +391,16 @@ export class VideosListComponent implements OnInit, OnDestroy {
       ? +initPage
       : 1
 
-    this.route.queryParams.subscribe(queryParams => {
-      const page = queryParams['page']
-      if (!page || +page === this.pagination.currentPage) return
+    this.route.queryParams
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe(queryParams => {
+        const page = queryParams['page']
+        if (!page || +page === this.pagination.currentPage) return
 
-      resetCurrentPage(this.pagination)
-      this.pagination.currentPage = +page
+        resetCurrentPage(this.pagination)
+        this.pagination.currentPage = +page
 
-      this.loadMoreVideos({ reset: true })
-    })
+        this.loadMoreVideos({ reset: true })
+      })
   }
 }

@@ -1,50 +1,65 @@
-import { ActivityPubOrderedCollection, ActivitypubHttpFetcherPayload, VideoObject } from '@peertube/peertube-models'
+import { ActivitypubHttpFetcherPayload, VideoObject } from '@peertube/peertube-models'
 import { runInReadCommittedTransaction } from '@server/helpers/database-utils.js'
-import { logger, loggerTagsFactory } from '@server/helpers/logger.js'
+import { createLogger } from '@server/helpers/logger.js'
+import { getRemoteErrorLogLevel } from '@server/helpers/remote-errors.js'
 import { JobQueue } from '@server/lib/job-queue/index.js'
 import { VideoCommentModel } from '@server/models/video/video-comment.js'
 import { VideoShareModel } from '@server/models/video/video-share.js'
 import { VideoModel } from '@server/models/video/video.js'
 import { MVideo } from '@server/types/models/index.js'
-import { fetchAP } from '../../activity.js'
-import { crawlCollectionPage } from '../../crawl.js'
+import { crawlCollectionPage, fetchCollectionTotalItems } from '../../crawl.js'
 import { addVideoShares } from '../../share.js'
 import { addVideoComments } from '../../video-comments.js'
 
-const lTags = loggerTagsFactory('ap', 'video')
+const logger = createLogger('ap', 'video')
 
 export type SyncParam = {
-  rates: boolean
+  // true to crawl them inline, false to crawl them in a job
   shares: boolean
   comments: boolean
+
+  // Refresh an outdated video inline instead of in a job
   refreshVideo?: boolean
 }
 
-export async function syncVideoExternalAttributes (
+export function syncVideoExternalAttributes (
   video: MVideo,
   fetchedVideo: VideoObject,
-  syncParam: Pick<SyncParam, 'rates' | 'shares' | 'comments'>
+  syncParam: Pick<SyncParam, 'shares' | 'comments'>,
+  options: {
+    skipRates?: boolean
+  } = {}
 ) {
-  logger.info('Adding likes/dislikes/shares/comments of video %s.', video.uuid)
+  return logger.withContext([ video.uuid, video.url ], async () => {
+    logger.info('Adding likes/dislikes/shares/comments of video %s.', video.uuid)
 
-  const ratePromise = updateVideoRates(video, fetchedVideo)
-  if (syncParam.rates) await ratePromise
+    // Only 2 requests in parallel to get the counts: no need for a job
+    if (options.skipRates !== true) await updateVideoRates(video, fetchedVideo)
 
-  await syncShares(video, fetchedVideo, syncParam.shares)
+    await syncShares(video, fetchedVideo, syncParam.shares)
 
-  await syncComments(video, fetchedVideo, syncParam.comments)
+    await syncComments(video, fetchedVideo, syncParam.comments)
+  })
 }
 
+// Never throws: rates are not essential, so a remote error must not fail the video creation/update
 export async function updateVideoRates (video: MVideo, fetchedVideo: VideoObject) {
-  const [ likes, dislikes ] = await Promise.all([
-    getRatesCount('like', video, fetchedVideo),
-    getRatesCount('dislike', video, fetchedVideo)
-  ])
+  try {
+    const [ likes, dislikes ] = await Promise.all([
+      getRatesCount('like', video, fetchedVideo),
+      getRatesCount('dislike', video, fetchedVideo)
+    ])
 
-  return runInReadCommittedTransaction(async t => {
-    await VideoModel.updateRatesOf(video.id, 'like', likes, t)
-    await VideoModel.updateRatesOf(video.id, 'dislike', dislikes, t)
-  })
+    // Remote video may not provide likes/dislikes collections
+    if (likes === undefined && dislikes === undefined) return
+
+    await runInReadCommittedTransaction(async t => {
+      if (likes !== undefined) await VideoModel.updateRatesOf(video.id, 'like', likes, t)
+      if (dislikes !== undefined) await VideoModel.updateRatesOf(video.id, 'dislike', dislikes, t)
+    })
+  } catch (err) {
+    logger.warn('Cannot sync rates of video %s.', video.url, { err })
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -60,14 +75,7 @@ async function getRatesCount (type: 'like' | 'dislike', video: MVideo, fetchedVi
 
   logger.info('Sync %s of video %s', type, video.url)
 
-  const { body } = await fetchAP<ActivityPubOrderedCollection<any>>(uri)
-
-  if (isNaN(body.totalItems)) {
-    logger.error('Cannot sync %s of video %s, totalItems is not a number', type, video.url, { body })
-    return
-  }
-
-  return body.totalItems
+  return fetchCollectionTotalItems(uri)
 }
 
 function syncShares (video: MVideo, fetchedVideo: VideoObject, isSync: boolean) {
@@ -82,7 +90,7 @@ function syncShares (video: MVideo, fetchedVideo: VideoObject, isSync: boolean) 
   const cleaner = crawlStartDate => VideoShareModel.cleanOldSharesOf(video.id, crawlStartDate)
 
   return crawlCollectionPage<string>(uri, handler, cleaner)
-    .catch(err => logger.error('Cannot add shares of video %s.', video.uuid, { err, rootUrl: uri, ...lTags(video.uuid, video.url) }))
+    .catch(err => logger.log(getRemoteErrorLogLevel(err), 'Cannot add shares of video %s.', video.uuid, { err, rootUrl: uri }))
 }
 
 function syncComments (video: MVideo, fetchedVideo: VideoObject, isSync: boolean) {
@@ -97,7 +105,7 @@ function syncComments (video: MVideo, fetchedVideo: VideoObject, isSync: boolean
   const cleaner = crawlStartDate => VideoCommentModel.cleanOldCommentsOf(video.id, crawlStartDate)
 
   return crawlCollectionPage<string>(uri, handler, cleaner)
-    .catch(err => logger.error('Cannot add comments of video %s.', video.uuid, { err, rootUrl: uri, ...lTags(video.uuid, video.url) }))
+    .catch(err => logger.log(getRemoteErrorLogLevel(err), 'Cannot add comments of video %s.', video.uuid, { err, rootUrl: uri }))
 }
 
 function createJob (payload: ActivitypubHttpFetcherPayload) {

@@ -1,5 +1,5 @@
 import { NgClass } from '@angular/common'
-import { Component, OnInit, inject, input, viewChild } from '@angular/core'
+import { Component, OnInit, inject, input, viewChild, ChangeDetectionStrategy } from '@angular/core'
 import { FormsModule, ReactiveFormsModule } from '@angular/forms'
 import { Notifier } from '@app/core'
 import { ABUSE_REASON_VALIDATOR } from '@app/shared/form-validators/abuse-validators'
@@ -19,6 +19,7 @@ import { AbuseService } from '../abuse.service'
   selector: 'my-comment-report',
   templateUrl: './report.component.html',
   styleUrls: [ './report.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     GlobalIconComponent,
     FormsModule,
@@ -35,6 +36,8 @@ export class CommentReportComponent extends FormReactive implements OnInit {
   private notifier = inject(Notifier)
 
   readonly comment = input<VideoComment>(null)
+  readonly videoUUID = input<string>(undefined)
+  readonly videoPassword = input<string>(undefined)
 
   readonly modal = viewChild<NgbModal>('modal')
 
@@ -84,9 +87,10 @@ export class CommentReportComponent extends FormReactive implements OnInit {
       reason,
       predefinedReasons,
       comment: {
-        id: this.comment().id
+        id: this.comment().id,
+        videoUUID: this.videoUUID()
       }
-    }).subscribe({
+    }, { videoPassword: this.videoPassword() }).subscribe({
       next: () => {
         this.notifier.success($localize`Comment reported.`)
         this.hide()

@@ -1,5 +1,5 @@
-import { MChannel, MVideo, MVideoImmutable, MVideoPlaylist, MVideoPlaylistElement } from '@server/types/models/index.js'
-import { EventEmitter } from 'events'
+import { TypedEventEmitter } from '@peertube/peertube-node-utils'
+import { MChannel, MVideo, MVideoPlaylist, MVideoPlaylistElement } from '@server/types/models/index.js'
 
 export interface PeerTubeInternalEvents {
   'video-created': (options: { video: MVideo }) => void
@@ -18,24 +18,13 @@ export interface PeerTubeInternalEvents {
   'playlist-element-updated': (options: { playlistElement: MVideoPlaylistElement }) => void
   'playlist-element-deleted': (options: { playlistElement: MVideoPlaylistElement }) => void
 
-  'chapters-updated': (options: { video: MVideoImmutable }) => void
+  'chapters-updated': (options: { video: MVideo }) => void
+
+  // Remote servers are about to be notified of a change of the local video or of one of its ActivityPub sub-resources
+  'local-video-federated': (options: { video: MVideo }) => void
 }
 
-// oxlint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
-declare interface InternalEventEmitter {
-  on<U extends keyof PeerTubeInternalEvents>(
-    event: U,
-    listener: PeerTubeInternalEvents[U]
-  ): this
-
-  emit<U extends keyof PeerTubeInternalEvents>(
-    event: U,
-    ...args: Parameters<PeerTubeInternalEvents[U]>
-  ): boolean
-}
-
-// oxlint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
-class InternalEventEmitter extends EventEmitter {
+class InternalEventEmitter extends TypedEventEmitter<PeerTubeInternalEvents> {
   private static instance: InternalEventEmitter
 
   static get Instance () {

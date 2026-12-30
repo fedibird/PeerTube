@@ -7,8 +7,9 @@ export class UserSettingsExporter extends AbstractUserExporter<UserSettingsExpor
       json: {
         email: this.user.email,
 
-        emailPublic: this.user.emailPublic,
         nsfwPolicy: this.user.nsfwPolicy,
+
+        aiUsagesHidden: this.user.aiUsagesHidden,
 
         autoPlayVideo: this.user.autoPlayVideo,
         autoPlayNextVideo: this.user.autoPlayNextVideo,
@@ -18,6 +19,8 @@ export class UserSettingsExporter extends AbstractUserExporter<UserSettingsExpor
 
         videosHistoryEnabled: this.user.videosHistoryEnabled,
         videoLanguages: this.user.videoLanguages,
+        videoCategories: this.user.videoCategories,
+        videoLive: this.user.videoLive,
         language: this.user.language,
 
         theme: this.user.theme,

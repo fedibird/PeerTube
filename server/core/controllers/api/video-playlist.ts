@@ -1,11 +1,16 @@
 import { forceNumber } from '@peertube/peertube-core-utils'
 import {
+  auditLog,
+  buildPlaylistAuditEntity,
+  buildPlaylistElementAuditEntity,
+  buildPlaylistElementsOrderAuditEntity,
+  getAuditActorFromRes
+} from '@server/lib/audit-log/index.js'
+import {
   HttpStatusCode,
   VideoChannelActivityAction,
   VideoPlaylistCreate,
-  VideoPlaylistCreateResult,
   VideoPlaylistElementCreate,
-  VideoPlaylistElementCreateResult,
   VideoPlaylistElementUpdate,
   VideoPlaylistPrivacy,
   VideoPlaylistPrivacyType,
@@ -16,20 +21,22 @@ import { uuidToShort } from '@peertube/peertube-node-utils'
 import { schedulePlaylistRefreshIfNeeded } from '@server/lib/activitypub/playlists/index.js'
 import { Hooks } from '@server/lib/plugins/hooks.js'
 import {
-  generateThumbnailForPlaylist,
+  generateThumbnailForPlaylistIfNeeded,
+  getFirstVisiblePlaylistElementId,
+  regeneratePlaylistThumbnailIfFirstVisibleChanged,
   reorderPlaylistOrElementsPosition,
   sendPlaylistPositionUpdateOfChannel
 } from '@server/lib/video-playlist.js'
+import { allowReplicaReadsToController } from '@server/middlewares/replica-reads.js'
 import { getServerActor } from '@server/models/application/application.js'
 import { VideoChannelActivityModel } from '@server/models/video/video-channel-activity.js'
-import { MVideoPlaylistFull, MVideoPlaylistThumbnail } from '@server/types/models/index.js'
+import { MVideoPlaylistFull } from '@server/types/models/index.js'
 import express from 'express'
-import { resetSequelizeInstance, retryTransactionWrapper } from '../../helpers/database-utils.js'
+import { resetSequelizeInstance, retryTransactionWrapper, runTransaction } from '../../helpers/database-utils.js'
 import { createReqFiles } from '../../helpers/express-utils.js'
-import { logger } from '../../helpers/logger.js'
+import { createLogger } from '../../helpers/logger.js'
 import { getFormattedObjects } from '../../helpers/utils.js'
 import { MIMETYPES, VIDEO_PLAYLIST_PRIVACIES } from '../../initializers/constants.js'
-import { sequelizeTypescript } from '../../initializers/database.js'
 import { sendCreateVideoPlaylist, sendDeleteVideoPlaylist, sendUpdateVideoPlaylist } from '../../lib/activitypub/send/index.js'
 import { getLocalVideoPlaylistActivityPubUrl, getLocalVideoPlaylistElementActivityPubUrl } from '../../lib/activitypub/url.js'
 import { createLocalPlaylistThumbnailsFromImage } from '../../lib/thumbnail.js'
@@ -58,6 +65,8 @@ import { AccountModel } from '../../models/account/account.js'
 import { VideoPlaylistElementModel } from '../../models/video/video-playlist-element.js'
 import { VideoPlaylistModel } from '../../models/video/video-playlist.js'
 
+const logger = createLogger()
+
 const reqThumbnailFile = createReqFiles([ 'thumbnailfile' ], MIMETYPES.IMAGE.MIMETYPE_EXT)
 
 const videoPlaylistRouter = express.Router()
@@ -73,10 +82,19 @@ videoPlaylistRouter.get(
   setDefaultSort,
   setDefaultPagination,
   commonVideoPlaylistFiltersValidator,
-  asyncMiddleware(listVideoPlaylists)
+  asyncMiddleware(allowReplicaReadsToController(listVideoPlaylists))
 )
 
 videoPlaylistRouter.get('/:playlistId', asyncMiddleware(videoPlaylistsGetValidator('summary')), getVideoPlaylist)
+
+videoPlaylistRouter.get(
+  '/:playlistId/videos',
+  asyncMiddleware(videoPlaylistsGetValidator('summary')),
+  paginationValidator,
+  setDefaultPagination,
+  optionalAuthenticate,
+  asyncMiddleware(allowReplicaReadsToController(listVideosOfPlaylist))
+)
 
 videoPlaylistRouter.post(
   '/',
@@ -91,7 +109,7 @@ videoPlaylistRouter.put(
   authenticate,
   reqThumbnailFile,
   asyncMiddleware(videoPlaylistsUpdateValidator),
-  asyncRetryTransactionMiddleware(updateVideoPlaylist)
+  asyncMiddleware(updateVideoPlaylist)
 )
 
 videoPlaylistRouter.delete(
@@ -104,15 +122,6 @@ videoPlaylistRouter.delete(
 // ---------------------------------------------------------------------------
 // Playlist elements
 // ---------------------------------------------------------------------------
-
-videoPlaylistRouter.get(
-  '/:playlistId/videos',
-  asyncMiddleware(videoPlaylistsGetValidator('summary')),
-  paginationValidator,
-  setDefaultPagination,
-  optionalAuthenticate,
-  asyncMiddleware(listVideosOfPlaylist)
-)
 
 videoPlaylistRouter.post(
   '/:playlistId/videos',
@@ -147,6 +156,8 @@ videoPlaylistRouter.delete(
 export {
   videoPlaylistRouter
 }
+
+// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 
@@ -186,65 +197,69 @@ async function createVideoPlaylist (req: express.Request, res: express.Response)
     ownerAccountId: res.locals.videoChannel?.Account.id ?? user.Account.id
   }) as MVideoPlaylistFull
 
-  videoPlaylist.url = getLocalVideoPlaylistActivityPubUrl(videoPlaylist) // We use the UUID, so set the URL after building the object
+  await logger.withContext([ videoPlaylist.uuid ], async () => {
+    videoPlaylist.url = getLocalVideoPlaylistActivityPubUrl(videoPlaylist) // We use the UUID, so set the URL after building the object
 
-  const videoChannel = res.locals.videoChannel
+    const videoChannel = res.locals.videoChannel
 
-  if (videoChannel && videoPlaylistInfo.videoChannelId) {
-    videoPlaylist.videoChannelId = videoChannel.id
-    videoPlaylist.VideoChannel = videoChannel
-  }
+    if (videoChannel && videoPlaylistInfo.videoChannelId) {
+      videoPlaylist.videoChannelId = videoChannel.id
+      videoPlaylist.VideoChannel = videoChannel
+    }
 
-  const thumbnailField = req.files?.['thumbnailfile']
-  const thumbnailModels = thumbnailField
-    ? await createLocalPlaylistThumbnailsFromImage({
-      inputPath: thumbnailField[0].path,
-      playlist: videoPlaylist,
-      automaticallyGenerated: false
+    const thumbnailField = req.files?.['thumbnailfile']
+    const thumbnailModels = thumbnailField
+      ? await createLocalPlaylistThumbnailsFromImage({
+        inputPath: thumbnailField[0].path,
+        playlist: videoPlaylist,
+        automaticallyGenerated: false
+      })
+      : undefined
+
+    const videoPlaylistCreated = await retryTransactionWrapper(() => {
+      return runTransaction(async t => {
+        if (videoPlaylist.videoChannelId) {
+          videoPlaylist.videoChannelPosition = await VideoPlaylistModel.getNextPositionOf({
+            videoChannelId: videoPlaylist.videoChannelId,
+            transaction: t
+          })
+        }
+
+        const videoPlaylistCreated = await videoPlaylist.save({ transaction: t }) as MVideoPlaylistFull
+
+        if (thumbnailModels) {
+          await videoPlaylistCreated.replaceAndSaveThumbnails(thumbnailModels, t)
+        }
+
+        // We need more attributes for the federation
+        videoPlaylistCreated.OwnerAccount = await AccountModel.load(user.Account.id, t)
+        await sendCreateVideoPlaylist(videoPlaylistCreated, t)
+
+        if (videoChannel) {
+          await VideoChannelActivityModel.addPlaylistActivity({
+            action: VideoChannelActivityAction.CREATE,
+            user,
+            channel: videoChannel,
+            playlist: videoPlaylistCreated,
+            transaction: t
+          })
+        }
+
+        return videoPlaylistCreated
+      })
     })
-    : undefined
 
-  const videoPlaylistCreated = await retryTransactionWrapper(() => {
-    return sequelizeTypescript.transaction(async t => {
-      if (videoPlaylist.videoChannelId) {
-        videoPlaylist.videoChannelPosition = await VideoPlaylistModel.getNextPositionOf({
-          videoChannelId: videoPlaylist.videoChannelId,
-          transaction: t
-        })
+    auditLog.create(getAuditActorFromRes(res), () => buildPlaylistAuditEntity(videoPlaylistCreated))
+
+    logger.info('Video playlist with uuid %s created.', videoPlaylist.uuid)
+
+    return res.json({
+      videoPlaylist: {
+        id: videoPlaylistCreated.id,
+        shortUUID: uuidToShort(videoPlaylistCreated.uuid),
+        uuid: videoPlaylistCreated.uuid
       }
-
-      const videoPlaylistCreated = await videoPlaylist.save({ transaction: t }) as MVideoPlaylistFull
-
-      if (thumbnailModels) {
-        await videoPlaylistCreated.replaceAndSaveThumbnails(thumbnailModels, t)
-      }
-
-      // We need more attributes for the federation
-      videoPlaylistCreated.OwnerAccount = await AccountModel.load(user.Account.id, t)
-      await sendCreateVideoPlaylist(videoPlaylistCreated, t)
-
-      if (videoChannel) {
-        await VideoChannelActivityModel.addPlaylistActivity({
-          action: VideoChannelActivityAction.CREATE,
-          user,
-          channel: videoChannel,
-          playlist: videoPlaylistCreated,
-          transaction: t
-        })
-      }
-
-      return videoPlaylistCreated
     })
-  })
-
-  logger.info('Video playlist with uuid %s created.', videoPlaylist.uuid)
-
-  return res.json({
-    videoPlaylist: {
-      id: videoPlaylistCreated.id,
-      shortUUID: uuidToShort(videoPlaylistCreated.uuid),
-      uuid: videoPlaylistCreated.uuid
-    } as VideoPlaylistCreateResult
   })
 }
 
@@ -255,156 +270,175 @@ async function updateVideoPlaylist (req: express.Request, res: express.Response)
   const wasPrivatePlaylist = playlist.privacy === VideoPlaylistPrivacy.PRIVATE
   const wasNotPrivatePlaylist = playlist.privacy !== VideoPlaylistPrivacy.PRIVATE
 
-  let removedFromChannel: { id: number, position: number }
-
   const thumbnailField = req.files?.['thumbnailfile']
-  const thumbnailModels = thumbnailField
-    ? await createLocalPlaylistThumbnailsFromImage({
-      inputPath: thumbnailField[0].path,
-      playlist,
-      automaticallyGenerated: false
-    })
-    : undefined
 
-  try {
-    await sequelizeTypescript.transaction(async t => {
-      const newChannel = res.locals.videoChannel
-      const user = res.locals.oauth.token.User
+  const oldPlaylistAuditEntity = auditLog.snapshot(() => buildPlaylistAuditEntity(playlist))
 
-      // Had a channel, but the user changed it (to null or another channel)
-      if (playlist.videoChannelId && body.videoChannelId !== undefined && body.videoChannelId !== playlist.videoChannelId) {
-        await VideoChannelActivityModel.addPlaylistActivity({
-          action: VideoChannelActivityAction.REMOVE_CHANNEL_OWNERSHIP,
-          user,
-          channel: playlist.VideoChannel,
-          playlist,
-          transaction: t
+  await logger.withContext([ playlist.uuid ], async () => {
+    try {
+      // A concurrent request updating the same playlist thumbnails can hit the unique index on thumbnail size
+      await retryTransactionWrapper(async () => {
+        // Build the thumbnails here so it's rebuilt on retry
+        const thumbnailModels = thumbnailField
+          ? await createLocalPlaylistThumbnailsFromImage({
+            inputPath: thumbnailField[0].path,
+            playlist,
+            automaticallyGenerated: false
+          })
+          : undefined
+
+        return runTransaction(async t => {
+          // If this is a retried attempt, sequelize would otherwise think this instance has not changed
+          await playlist.reload({ transaction: t })
+
+          let removedFromChannel: { id: number, position: number }
+
+          const newChannel = res.locals.videoChannel
+          const user = res.locals.oauth.token.User
+
+          // Had a channel, but the user changed it (to null or another channel)
+          if (playlist.videoChannelId && body.videoChannelId !== undefined && body.videoChannelId !== playlist.videoChannelId) {
+            await VideoChannelActivityModel.addPlaylistActivity({
+              action: VideoChannelActivityAction.REMOVE_CHANNEL_OWNERSHIP,
+              user,
+              channel: playlist.VideoChannel,
+              playlist,
+              transaction: t
+            })
+
+            removedFromChannel = {
+              id: playlist.videoChannelId,
+              position: playlist.videoChannelPosition
+            }
+
+            playlist.videoChannelId = null
+            playlist.VideoChannel = null
+          }
+
+          if (newChannel && newChannel.id !== playlist.videoChannelId) {
+            await VideoChannelActivityModel.addPlaylistActivity({
+              action: VideoChannelActivityAction.CREATE_CHANNEL_OWNERSHIP,
+              user,
+              channel: newChannel,
+              playlist,
+              transaction: t
+            })
+
+            playlist.videoChannelPosition = await VideoPlaylistModel.getNextPositionOf({
+              videoChannelId: newChannel.id,
+              transaction: t
+            })
+
+            playlist.videoChannelId = newChannel.id
+            playlist.VideoChannel = newChannel
+          } else if (newChannel) {
+            await VideoChannelActivityModel.addPlaylistActivity({
+              action: VideoChannelActivityAction.UPDATE,
+              user: res.locals.oauth.token.User,
+              channel: newChannel,
+              playlist,
+              transaction: t
+            })
+          }
+
+          if (body.displayName !== undefined) playlist.name = body.displayName
+          if (body.description !== undefined) playlist.description = body.description
+
+          if (body.privacy !== undefined) {
+            playlist.privacy = forceNumber(body.privacy) as VideoPlaylistPrivacyType
+
+            if (wasNotPrivatePlaylist === true && playlist.privacy === VideoPlaylistPrivacy.PRIVATE) {
+              await sendDeleteVideoPlaylist(playlist, t)
+            }
+          }
+
+          const playlistUpdated = await playlist.save({ transaction: t })
+
+          auditLog.update(getAuditActorFromRes(res), () => buildPlaylistAuditEntity(playlistUpdated), oldPlaylistAuditEntity, {
+            transaction: t
+          })
+
+          if (thumbnailModels) {
+            await playlistUpdated.replaceAndSaveThumbnails(thumbnailModels, t)
+          }
+
+          const isNewPlaylist = wasPrivatePlaylist && playlistUpdated.privacy !== VideoPlaylistPrivacy.PRIVATE
+
+          if (isNewPlaylist) {
+            await sendCreateVideoPlaylist(playlistUpdated, t)
+          } else {
+            await sendUpdateVideoPlaylist(playlistUpdated, t)
+          }
+
+          if (removedFromChannel) {
+            await VideoPlaylistModel.increasePositionOf({
+              videoChannelId: removedFromChannel.id,
+              fromPosition: removedFromChannel.position,
+              by: -1,
+              transaction: t
+            })
+
+            await sendPlaylistPositionUpdateOfChannel(removedFromChannel.id, t)
+          }
+
+          logger.info('Video playlist %s updated.', playlist.uuid)
+
+          return playlistUpdated
         })
+      }, { retryUniqueConstraintViolation: true })
+    } catch (err) {
+      logger.debug('Cannot update the video playlist.', { err })
 
-        removedFromChannel = {
-          id: playlist.videoChannelId,
-          position: playlist.videoChannelPosition
-        }
+      // Leave the instance clean for any other code path that might reuse it after this handler returns
+      await resetSequelizeInstance(playlist)
 
-        playlist.videoChannelId = null
-        playlist.VideoChannel = null
-      }
+      throw err
+    }
 
-      if (newChannel && newChannel.id !== playlist.videoChannelId) {
-        await VideoChannelActivityModel.addPlaylistActivity({
-          action: VideoChannelActivityAction.CREATE_CHANNEL_OWNERSHIP,
-          user,
-          channel: newChannel,
-          playlist,
-          transaction: t
-        })
-
-        playlist.videoChannelPosition = await VideoPlaylistModel.getNextPositionOf({
-          videoChannelId: newChannel.id,
-          transaction: t
-        })
-
-        playlist.videoChannelId = newChannel.id
-        playlist.VideoChannel = newChannel
-      } else if (newChannel) {
-        await VideoChannelActivityModel.addPlaylistActivity({
-          action: VideoChannelActivityAction.UPDATE,
-          user: res.locals.oauth.token.User,
-          channel: newChannel,
-          playlist,
-          transaction: t
-        })
-      }
-
-      if (body.displayName !== undefined) playlist.name = body.displayName
-      if (body.description !== undefined) playlist.description = body.description
-
-      if (body.privacy !== undefined) {
-        playlist.privacy = forceNumber(body.privacy) as VideoPlaylistPrivacyType
-
-        if (wasNotPrivatePlaylist === true && playlist.privacy === VideoPlaylistPrivacy.PRIVATE) {
-          await sendDeleteVideoPlaylist(playlist, t)
-        }
-      }
-
-      const playlistUpdated = await playlist.save({ transaction: t })
-
-      if (thumbnailModels) {
-        await playlistUpdated.replaceAndSaveThumbnails(thumbnailModels, t)
-      }
-
-      const isNewPlaylist = wasPrivatePlaylist && playlistUpdated.privacy !== VideoPlaylistPrivacy.PRIVATE
-
-      if (isNewPlaylist) {
-        await sendCreateVideoPlaylist(playlistUpdated, t)
-      } else {
-        await sendUpdateVideoPlaylist(playlistUpdated, t)
-      }
-
-      if (removedFromChannel) {
-        await VideoPlaylistModel.increasePositionOf({
-          videoChannelId: removedFromChannel.id,
-          fromPosition: removedFromChannel.position,
-          by: -1,
-          transaction: t
-        })
-
-        await sendPlaylistPositionUpdateOfChannel(removedFromChannel.id, t)
-      }
-
-      logger.info('Video playlist %s updated.', playlist.uuid)
-
-      return playlistUpdated
-    })
-  } catch (err) {
-    logger.debug('Cannot update the video playlist.', { err })
-
-    // If the transaction is retried, sequelize will think the object has not changed
-    // So we need to restore the previous fields
-    await resetSequelizeInstance(playlist)
-
-    throw err
-  }
-
-  return res.type('json').status(HttpStatusCode.NO_CONTENT_204).end()
+    return res.type('json').status(HttpStatusCode.NO_CONTENT_204).end()
+  })
 }
 
 async function removeVideoPlaylist (req: express.Request, res: express.Response) {
   const videoPlaylistInstance = res.locals.videoPlaylistSummary
   const positionToDelete = videoPlaylistInstance.videoChannelPosition
 
-  await sequelizeTypescript.transaction(async t => {
-    await videoPlaylistInstance.destroy({ transaction: t })
+  await logger.withContext([ videoPlaylistInstance.uuid ], async () => {
+    await runTransaction(async t => {
+      await videoPlaylistInstance.destroy({ transaction: t })
 
-    if (videoPlaylistInstance.privacy !== VideoPlaylistPrivacy.PRIVATE) {
-      await sendDeleteVideoPlaylist(videoPlaylistInstance, t)
-    }
+      auditLog.delete(getAuditActorFromRes(res), () => buildPlaylistAuditEntity(videoPlaylistInstance), { transaction: t })
 
-    if (videoPlaylistInstance.videoChannelId) {
-      await VideoPlaylistModel.increasePositionOf({
-        videoChannelId: videoPlaylistInstance.videoChannelId,
-        fromPosition: positionToDelete,
-        by: -1,
-        transaction: t
-      })
-    }
+      if (videoPlaylistInstance.privacy !== VideoPlaylistPrivacy.PRIVATE) {
+        await sendDeleteVideoPlaylist(videoPlaylistInstance, t)
+      }
 
-    if (videoPlaylistInstance.videoChannelId) {
-      await sendPlaylistPositionUpdateOfChannel(videoPlaylistInstance.videoChannelId, t)
+      if (videoPlaylistInstance.videoChannelId) {
+        await VideoPlaylistModel.increasePositionOf({
+          videoChannelId: videoPlaylistInstance.videoChannelId,
+          fromPosition: positionToDelete,
+          by: -1,
+          transaction: t
+        })
+      }
 
-      await VideoChannelActivityModel.addPlaylistActivity({
-        action: VideoChannelActivityAction.DELETE,
-        user: res.locals.oauth.token.User,
-        channel: videoPlaylistInstance.VideoChannel,
-        playlist: videoPlaylistInstance,
-        transaction: t
-      })
-    }
+      if (videoPlaylistInstance.videoChannelId) {
+        await sendPlaylistPositionUpdateOfChannel(videoPlaylistInstance.videoChannelId, t)
 
-    logger.info('Video playlist %s deleted.', videoPlaylistInstance.uuid)
+        await VideoChannelActivityModel.addPlaylistActivity({
+          action: VideoChannelActivityAction.DELETE,
+          user: res.locals.oauth.token.User,
+          channel: videoPlaylistInstance.VideoChannel,
+          playlist: videoPlaylistInstance,
+          transaction: t
+        })
+      }
+
+      logger.info('Video playlist %s deleted.', videoPlaylistInstance.uuid)
+    })
+
+    return res.type('json').status(HttpStatusCode.NO_CONTENT_204).end()
   })
-
-  return res.type('json').status(HttpStatusCode.NO_CONTENT_204).end()
 }
 
 // ---------------------------------------------------------------------------
@@ -414,10 +448,9 @@ async function removeVideoPlaylist (req: express.Request, res: express.Response)
 async function addVideoInPlaylist (req: express.Request, res: express.Response) {
   const body: VideoPlaylistElementCreate = req.body
   const videoPlaylist = res.locals.videoPlaylistFull
-  const video = res.locals.videoThumbnails
+  const video = res.locals.videoThumbnailsBlacklist
 
-  const playlistElement = await sequelizeTypescript.transaction(async t => {
-    // const position = await VideoPlaylistElementModel.getNextPositionOf(videoPlaylist.id, t)
+  const playlistElement = await runTransaction(async t => {
     await VideoPlaylistElementModel.increasePositionOf({
       videoPlaylistId: videoPlaylist.id,
       fromPosition: 1,
@@ -453,12 +486,12 @@ async function addVideoInPlaylist (req: express.Request, res: express.Response) 
   })
 
   // If the user did not set a thumbnail, automatically take the video thumbnail
-  if (videoPlaylist.shouldGenerateThumbnailWithNewElement(playlistElement)) {
-    await generateThumbnailForPlaylist(videoPlaylist, video)
-  }
+  await generateThumbnailForPlaylistIfNeeded({ videoPlaylist, element: playlistElement, video })
 
   sendUpdateVideoPlaylist(videoPlaylist, undefined)
     .catch(err => logger.error('Cannot send video playlist update.', { err }))
+
+  auditLog.create(getAuditActorFromRes(res), () => buildPlaylistElementAuditEntity({ playlist: videoPlaylist, element: playlistElement }))
 
   logger.info('Video added in playlist %s at position %d.', videoPlaylist.uuid, playlistElement.position)
 
@@ -467,7 +500,7 @@ async function addVideoInPlaylist (req: express.Request, res: express.Response) 
   return res.json({
     videoPlaylistElement: {
       id: playlistElement.id
-    } as VideoPlaylistElementCreateResult
+    }
   })
 }
 
@@ -476,7 +509,11 @@ async function updateVideoPlaylistElement (req: express.Request, res: express.Re
   const videoPlaylist = res.locals.videoPlaylistFull
   const videoPlaylistElement = res.locals.videoPlaylistElement
 
-  const playlistElement: VideoPlaylistElementModel = await sequelizeTypescript.transaction(async t => {
+  const oldElementAuditEntity = auditLog.snapshot(() =>
+    buildPlaylistElementAuditEntity({ playlist: videoPlaylist, element: videoPlaylistElement })
+  )
+
+  const playlistElement: VideoPlaylistElementModel = await runTransaction(async t => {
     if (body.startTimestamp !== undefined) videoPlaylistElement.startTimestamp = body.startTimestamp
     if (body.stopTimestamp !== undefined) videoPlaylistElement.stopTimestamp = body.stopTimestamp
 
@@ -500,6 +537,12 @@ async function updateVideoPlaylistElement (req: express.Request, res: express.Re
     return element
   })
 
+  auditLog.update(
+    getAuditActorFromRes(res),
+    () => buildPlaylistElementAuditEntity({ playlist: videoPlaylist, element: playlistElement }),
+    oldElementAuditEntity
+  )
+
   logger.info('Element of position %d of playlist %s updated.', playlistElement.position, videoPlaylist.uuid)
 
   return res.type('json').status(HttpStatusCode.NO_CONTENT_204).end()
@@ -510,8 +553,16 @@ async function removeVideoFromPlaylist (req: express.Request, res: express.Respo
   const videoPlaylist = res.locals.videoPlaylistFull
   const positionToDelete = videoPlaylistElement.position
 
-  await sequelizeTypescript.transaction(async t => {
+  const firstVisibleElementId = await getFirstVisiblePlaylistElementId(videoPlaylist)
+
+  await runTransaction(async t => {
     await videoPlaylistElement.destroy({ transaction: t })
+
+    auditLog.delete(
+      getAuditActorFromRes(res),
+      () => buildPlaylistElementAuditEntity({ playlist: videoPlaylist, element: videoPlaylistElement }),
+      { transaction: t }
+    )
 
     // Decrease position of the next elements
     await VideoPlaylistElementModel.increasePositionOf({
@@ -537,10 +588,7 @@ async function removeVideoFromPlaylist (req: express.Request, res: express.Respo
     logger.info('Video playlist element %d of playlist %s deleted.', videoPlaylistElement.position, videoPlaylist.uuid)
   })
 
-  // Do we need to regenerate the default thumbnail?
-  if (positionToDelete === 1 && videoPlaylist.hasGeneratedThumbnail()) {
-    await regeneratePlaylistThumbnail(videoPlaylist)
-  }
+  await regeneratePlaylistThumbnailIfFirstVisibleChanged(videoPlaylist, firstVisibleElementId)
 
   sendUpdateVideoPlaylist(videoPlaylist, undefined)
     .catch(err => logger.error('Cannot send video playlist update.', { err }))
@@ -560,7 +608,9 @@ async function reorderVideosOfPlaylist (req: express.Request, res: express.Respo
     return res.status(HttpStatusCode.NO_CONTENT_204).end()
   }
 
-  await sequelizeTypescript.transaction(async t => {
+  const firstVisibleElementId = await getFirstVisiblePlaylistElementId(videoPlaylist)
+
+  await runTransaction(async t => {
     await reorderPlaylistOrElementsPosition({
       model: VideoPlaylistElementModel,
       instance: videoPlaylist,
@@ -572,12 +622,16 @@ async function reorderVideosOfPlaylist (req: express.Request, res: express.Respo
 
     videoPlaylist.changed('updatedAt', true)
     await videoPlaylist.save({ transaction: t })
+
+    auditLog.update(
+      getAuditActorFromRes(res),
+      () => buildPlaylistElementsOrderAuditEntity({ playlist: videoPlaylist, position: insertAfter, reorderLength }),
+      auditLog.snapshot(() => buildPlaylistElementsOrderAuditEntity({ playlist: videoPlaylist, position: start, reorderLength })),
+      { transaction: t }
+    )
   })
 
-  // The first element changed
-  if ((start === 1 || insertAfter === 0) && videoPlaylist.hasGeneratedThumbnail()) {
-    await regeneratePlaylistThumbnail(videoPlaylist)
-  }
+  await regeneratePlaylistThumbnailIfFirstVisibleChanged(videoPlaylist, firstVisibleElementId)
 
   await sendUpdateVideoPlaylist(videoPlaylist, undefined)
 
@@ -613,11 +667,4 @@ async function listVideosOfPlaylist (req: express.Request, res: express.Response
 
   const options = { accountId: user?.Account?.id }
   return res.json(getFormattedObjects(resultList.data, resultList.total, options))
-}
-
-async function regeneratePlaylistThumbnail (videoPlaylist: MVideoPlaylistThumbnail) {
-  await videoPlaylist.removeThumbnails(undefined)
-
-  const firstElement = await VideoPlaylistElementModel.loadFirstElementWithVideoThumbnail(videoPlaylist.id)
-  if (firstElement) await generateThumbnailForPlaylist(videoPlaylist, firstElement.Video)
 }

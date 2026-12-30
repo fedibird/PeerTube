@@ -1,13 +1,13 @@
 import { forceNumber } from '@peertube/peertube-core-utils'
-import { HttpStatusCode, ServerErrorCode, UserRole, UserRoleType, UserUpdateMe } from '@peertube/peertube-models'
+import { HttpStatusCode, UserRole, UserRoleType, UserUpdate, UserUpdateMe } from '@peertube/peertube-models'
 import { isStringArray } from '@server/helpers/custom-validators/search.js'
-import { isNSFWFlagsValid } from '@server/helpers/custom-validators/videos.js'
+import { isNSFWFlagsValid, isVideoAIUsageArrayValid } from '@server/helpers/custom-validators/videos.js'
 import { loadReservedActorName } from '@server/lib/local-actor.js'
 import { Hooks } from '@server/lib/plugins/hooks.js'
-import { MUser } from '@server/types/models/user/user.js'
+import { MUser } from '@server/types/models/index.js'
 import express from 'express'
 import { body, param, query } from 'express-validator'
-import { exists, isIdValid, toArray, toBooleanOrNull, toIntOrNull } from '../../../helpers/custom-validators/misc.js'
+import { isIdValid, toArray, toBooleanOrNull, toIntOrNull } from '../../../helpers/custom-validators/misc.js'
 import { isThemeNameValid } from '../../../helpers/custom-validators/plugins.js'
 import {
   isUserAdminFlagsValid,
@@ -16,7 +16,6 @@ import {
   isUserBlockedReasonValid,
   isUserDescriptionValid,
   isUserDisplayNameValid,
-  isUserEmailPublicValid,
   isUserFeatureInfo,
   isUserLanguage,
   isUserNoModal,
@@ -26,18 +25,24 @@ import {
   isUserPasswordValidOrEmpty,
   isUserRoleValid,
   isUserUsernameValid,
+  isUserVideoCategories,
   isUserVideoLanguages,
+  isUserVideoLive,
   isUserVideoQuotaDailyValid,
   isUserVideoQuotaValid,
   isUserVideosHistoryEnabledValid
 } from '../../../helpers/custom-validators/users.js'
 import { isVideoChannelUsernameValid } from '../../../helpers/custom-validators/video-channels.js'
-import { logger } from '../../../helpers/logger.js'
+import { createLogger } from '../../../helpers/logger.js'
+import { isSecretEqual } from '../../../helpers/peertube-crypto.js'
 import { isThemeRegistered } from '../../../lib/plugins/theme-utils.js'
-import { Redis } from '../../../lib/redis.js'
+import { Redis } from '../../../lib/redis/index.js'
 import {
   areValidationErrors,
+  checkCanModerate,
   checkEmailDoesNotAlreadyExist,
+  checkPasswordConfirmation,
+  checkUserCurrentPassword,
   checkUserEmailExistPermissive,
   checkUserIdExist,
   checkUsernameOrEmailDoNotAlreadyExist,
@@ -45,6 +50,8 @@ import {
   doesVideoExist,
   isValidVideoIdParam
 } from '../shared/index.js'
+
+const logger = createLogger()
 
 export const usersListValidator = [
   query('blocked')
@@ -112,6 +119,8 @@ export const usersAddValidator = [
       }
     }
 
+    if (req.body.role === UserRole.ADMINISTRATOR && !await checkPasswordConfirmation(req, res)) return
+
     return next()
   }
 ]
@@ -129,7 +138,7 @@ export const usersRemoveValidator = [
       return res.fail({ message: 'Cannot remove the root user' })
     }
 
-    if (!checkCanModerate(user, res)) return
+    if (!checkCanModerate({ authUser: res.locals.oauth.token.User, onUser: user, req, res })) return
 
     return next()
   }
@@ -151,7 +160,7 @@ export const usersBlockToggleValidator = [
       return res.fail({ message: 'Cannot block the root user' })
     }
 
-    if (!checkCanModerate(user, res)) return
+    if (!checkCanModerate({ authUser: res.locals.oauth.token.User, onUser: user, req, res })) return
 
     return next()
   }
@@ -206,14 +215,16 @@ export const usersUpdateValidator = [
       return res.fail({ message: 'Cannot change root role.' })
     }
 
-    if (!checkCanModerate(user, res)) return
-    if (req.body.role && !checkCanSetRole(req.body.role, res)) return
+    if (!checkCanModerate({ authUser: res.locals.oauth.token.User, onUser: user, req, res })) return
+    if (req.body.role !== undefined && !checkCanSetRole(req.body.role, res)) return
 
     if (
       req.body.email &&
       req.body.email !== user.email &&
       !await checkEmailDoesNotAlreadyExist({ email: req.body.email, req, res })
     ) return
+
+    if (isAdminRoleOrCredentialsUpdate(user, req.body) && !await checkPasswordConfirmation(req, res)) return
 
     return next()
   }
@@ -228,13 +239,10 @@ export const usersUpdateMeValidator = [
     .custom(isUserDescriptionValid),
   body('currentPassword')
     .optional()
-    .custom(exists),
+    .isString(),
   body('password')
     .optional()
     .custom(isUserPasswordValid),
-  body('emailPublic')
-    .optional()
-    .custom(isUserEmailPublicValid),
   body('email')
     .optional()
     .isEmail(),
@@ -254,6 +262,9 @@ export const usersUpdateMeValidator = [
   body('nsfwFlagsBlurred')
     .optional()
     .custom(isNSFWFlagsValid),
+  body('aiUsagesHidden')
+    .optional()
+    .custom(isVideoAIUsageArrayValid).withMessage('Should have a valid aiUsagesHidden array'),
 
   body('autoPlayVideo')
     .optional()
@@ -264,6 +275,12 @@ export const usersUpdateMeValidator = [
   body('videoLanguages')
     .optional()
     .custom(isUserVideoLanguages),
+  body('videoCategories')
+    .optional()
+    .custom(isUserVideoCategories),
+  body('videoLive')
+    .optional()
+    .custom(isUserVideoLive),
   body('language')
     .optional()
     .custom(isUserLanguage),
@@ -318,13 +335,19 @@ export const usersUpdateMeValidator = [
         return res.fail({ message: req.t('currentPassword parameter is missing') })
       }
 
-      if (await user.isPasswordMatch(body.currentPassword) !== true) {
-        return res.fail({
-          status: HttpStatusCode.UNAUTHORIZED_401,
-          message: req.t('currentPassword is invalid.'),
-          type: ServerErrorCode.CURRENT_PASSWORD_IS_INVALID
-        })
+      // Validation errors are only checked below, so check the type before using the password
+      if (typeof body.currentPassword !== 'string') {
+        return res.fail({ message: req.t('currentPassword parameter is invalid') })
       }
+
+      const passwordValid = await checkUserCurrentPassword({
+        user,
+        currentPassword: body.currentPassword,
+        req,
+        res,
+        invalidStatus: HttpStatusCode.UNAUTHORIZED_401
+      })
+      if (!passwordValid) return
     }
 
     if (areValidationErrors(req, res, { omitBodyLog: true })) return
@@ -413,10 +436,9 @@ export const usersAskResetPasswordValidator = [
     }
 
     if (res.locals.user.pluginAuth) {
-      return res.fail({
-        status: HttpStatusCode.CONFLICT_409,
-        message: 'Cannot recover password of a user that uses a plugin authentication.'
-      })
+      logger.debug('User with email %s uses a plugin authentication, cannot recover its password.', email)
+      // Do not leak our emails
+      return res.status(HttpStatusCode.NO_CONTENT_204).end()
     }
 
     return next()
@@ -438,7 +460,7 @@ export const usersResetPasswordValidator = [
     const user = res.locals.user
     const redisVerificationString = await Redis.Instance.getResetPasswordVerificationString(user.id)
 
-    if (redisVerificationString !== req.body.verificationString) {
+    if (!isSecretEqual(redisVerificationString, req.body.verificationString)) {
       return res.fail({
         status: HttpStatusCode.FORBIDDEN_403,
         message: 'Invalid verification string.'
@@ -451,7 +473,7 @@ export const usersResetPasswordValidator = [
 
 export const usersCheckCurrentPasswordFactory = (targetUserIdGetter: (req: express.Request) => number | string) => {
   return [
-    body('currentPassword').optional().custom(exists),
+    body('currentPassword').optional().isString(),
 
     async (req: express.Request, res: express.Response, next: express.NextFunction) => {
       if (areValidationErrors(req, res)) return
@@ -472,13 +494,7 @@ export const usersCheckCurrentPasswordFactory = (targetUserIdGetter: (req: expre
         })
       }
 
-      if (await user.isPasswordMatch(req.body.currentPassword) !== true) {
-        return res.fail({
-          status: HttpStatusCode.FORBIDDEN_403,
-          message: 'currentPassword is invalid.',
-          type: ServerErrorCode.CURRENT_PASSWORD_IS_INVALID
-        })
-      }
+      if (!await checkUserCurrentPassword({ user, currentPassword: req.body.currentPassword, req, res })) return
 
       return next()
     }
@@ -486,9 +502,15 @@ export const usersCheckCurrentPasswordFactory = (targetUserIdGetter: (req: expre
 }
 
 export const userAutocompleteValidator = [
-  param('search')
+  query('search')
     .isString()
-    .not().isEmpty()
+    .not().isEmpty(),
+
+  (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (areValidationErrors(req, res)) return
+
+    return next()
+  }
 ]
 
 export const usersNewFeatureInfoReadValidator = [
@@ -506,18 +528,13 @@ export const usersNewFeatureInfoReadValidator = [
 // Private
 // ---------------------------------------------------------------------------
 
-function checkCanModerate (onUser: MUser, res: express.Response) {
-  const authUser = res.locals.oauth.token.User
+function isAdminRoleOrCredentialsUpdate (user: MUser, body: UserUpdate) {
+  if (body.role === UserRole.ADMINISTRATOR && user.role !== UserRole.ADMINISTRATOR) return true
+  if (user.role !== UserRole.ADMINISTRATOR) return false
 
-  if (authUser.role === UserRole.ADMINISTRATOR) return true
-  if (authUser.role === UserRole.MODERATOR && onUser.role === UserRole.USER) return true
-
-  res.fail({
-    status: HttpStatusCode.FORBIDDEN_403,
-    message: 'Users can only be managed by moderators or admins.'
-  })
-
-  return false
+  return body.password !== undefined ||
+    (body.email !== undefined && body.email !== user.email) ||
+    (body.pluginAuth !== undefined && body.pluginAuth !== user.pluginAuth)
 }
 
 function checkCanSetRole (role: UserRoleType, res: express.Response) {

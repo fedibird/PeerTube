@@ -9,13 +9,13 @@ import {
 } from '@peertube/peertube-models'
 import { uuidToShort } from '@peertube/peertube-node-utils'
 import { exists, isArray } from '@server/helpers/custom-validators/misc.js'
-import { retryTransactionWrapper } from '@server/helpers/database-utils.js'
+import { retryTransactionWrapper, runTransaction } from '@server/helpers/database-utils.js'
 import { createReqFiles } from '@server/helpers/express-utils.js'
 import { getFormattedObjects } from '@server/helpers/utils.js'
 import { getVideoThumbnailFile } from '@server/helpers/video.js'
 import { ASSETS_PATH, MIMETYPES } from '@server/initializers/constants.js'
-import { sequelizeTypescript } from '@server/initializers/database.js'
-import { federateVideoIfNeeded } from '@server/lib/activitypub/videos/index.js'
+import { scheduleVideoFederation } from '@server/lib/activitypub/videos/index.js'
+import { auditLog, buildVideoAuditEntity, buildVideoLiveAuditEntity, getAuditActorFromRes } from '@server/lib/audit-log/index.js'
 import { LocalVideoCreator } from '@server/lib/local-video-creator.js'
 import { Hooks } from '@server/lib/plugins/hooks.js'
 import { checkCanManageVideo } from '@server/middlewares/validators/shared/videos.js'
@@ -30,10 +30,10 @@ import { VideoChannelActivityModel } from '@server/models/video/video-channel-ac
 import { VideoLiveReplaySettingModel } from '@server/models/video/video-live-replay-setting.js'
 import { VideoLiveScheduleModel } from '@server/models/video/video-live-schedule.js'
 import { VideoLiveSessionModel } from '@server/models/video/video-live-session.js'
-import { MVideoLive } from '@server/types/models/index.js'
+import { MVideo, MVideoLive, MVideoLiveWithSettingSchedules } from '@server/types/models/index.js'
 import express from 'express'
 import { Transaction } from 'sequelize'
-import { logger, loggerTagsFactory } from '../../../helpers/logger.js'
+import { createLogger } from '../../../helpers/logger.js'
 import {
   asyncMiddleware,
   asyncRetryTransactionMiddleware,
@@ -43,7 +43,7 @@ import {
   setLiveSessionsSort
 } from '../../../middlewares/index.js'
 
-const lTags = loggerTagsFactory('api', 'live')
+const logger = createLogger('api', 'live')
 
 const liveRouter = express.Router()
 
@@ -137,41 +137,58 @@ async function updateLiveVideo (req: express.Request, res: express.Response) {
   const video = res.locals.videoFull
   const videoLive = res.locals.videoLive
 
-  await retryTransactionWrapper(() => {
-    return sequelizeTypescript.transaction(async t => {
-      const newReplaySettingModel = await updateReplaySettings(videoLive, body, t)
+  return logger.withContext([ video.uuid ], async () => {
+    const oldLiveAuditEntity = auditLog.snapshot(() => buildLiveAuditEntity(video, videoLive, videoLive.ReplaySetting?.privacy))
 
-      if (newReplaySettingModel) videoLive.replaySettingId = newReplaySettingModel.id
-      else videoLive.replaySettingId = null
+    // A retried transaction must start from the DB state, not from the values set by the rolled back attempt
+    const { replaySettingId: oldReplaySettingId, saveReplay: oldSaveReplay } = videoLive
 
-      if (exists(body.permanentLive)) videoLive.permanentLive = body.permanentLive
-      if (exists(body.latencyMode)) videoLive.latencyMode = body.latencyMode
-      if (exists(body.dvrWindow)) videoLive.dvrWindow = body.dvrWindow
+    await retryTransactionWrapper(() => {
+      return runTransaction(async t => {
+        videoLive.replaySettingId = oldReplaySettingId
+        videoLive.saveReplay = oldSaveReplay
 
-      if (body.schedules !== undefined) {
-        await VideoLiveScheduleModel.deleteAllOfLiveId(videoLive.id, t)
-        videoLive.LiveSchedules = []
+        const newReplaySettingModel = await updateReplaySettings(videoLive, body, t)
 
-        if (isArray(body.schedules)) {
-          videoLive.LiveSchedules = await VideoLiveScheduleModel.addToLiveId(videoLive.id, body.schedules.map(s => s.startAt), t)
+        if (newReplaySettingModel) videoLive.replaySettingId = newReplaySettingModel.id
+        else videoLive.replaySettingId = null
+
+        if (exists(body.permanentLive)) videoLive.permanentLive = body.permanentLive
+        if (exists(body.latencyMode)) videoLive.latencyMode = body.latencyMode
+        if (exists(body.dvrWindow)) videoLive.dvrWindow = body.dvrWindow
+
+        if (body.schedules !== undefined) {
+          await VideoLiveScheduleModel.deleteAllOfLiveId(videoLive.id, t)
+          videoLive.LiveSchedules = []
+
+          if (isArray(body.schedules)) {
+            videoLive.LiveSchedules = await VideoLiveScheduleModel.addToLiveId(videoLive.id, body.schedules.map(s => s.startAt), t)
+          }
         }
-      }
 
-      video.VideoLive = await videoLive.save({ transaction: t })
+        video.VideoLive = await videoLive.save({ transaction: t })
 
-      await VideoChannelActivityModel.addVideoActivity({
-        action: VideoChannelActivityAction.UPDATE,
-        user: res.locals.oauth.token.User,
-        channel: video.VideoChannel,
-        video,
-        transaction: t
+        auditLog.update(
+          getAuditActorFromRes(res),
+          () => buildLiveAuditEntity(video, videoLive, newReplaySettingModel?.privacy),
+          oldLiveAuditEntity,
+          { transaction: t }
+        )
+
+        await VideoChannelActivityModel.addVideoActivity({
+          action: VideoChannelActivityAction.UPDATE,
+          user: res.locals.oauth.token.User,
+          channel: video.VideoChannel,
+          video,
+          transaction: t
+        })
       })
     })
+
+    scheduleVideoFederation({ video })
+
+    return res.status(HttpStatusCode.NO_CONTENT_204).end()
   })
-
-  await federateVideoIfNeeded(video, false)
-
-  return res.status(HttpStatusCode.NO_CONTENT_204).end()
 }
 
 async function updateReplaySettings (videoLive: MVideoLive, body: LiveVideoUpdate, t: Transaction) {
@@ -198,60 +215,75 @@ async function updateReplaySettings (videoLive: MVideoLive, body: LiveVideoUpdat
 async function addLiveVideo (req: express.Request, res: express.Response) {
   const videoInfo: LiveVideoCreate = req.body
 
-  const thumbnailfile = getVideoThumbnailFile(req.files)
+  await logger.inContext(async () => {
+    const thumbnailfile = getVideoThumbnailFile(req.files)
 
-  const localVideoCreator = new LocalVideoCreator({
-    channel: res.locals.videoChannel,
-    chapters: undefined,
-    fallbackChapters: {
-      fromDescription: false,
-      finalFallback: undefined
-    },
-    liveAttributes: pick(videoInfo, [
-      'saveReplay',
-      'permanentLive',
-      'latencyMode',
-      'dvrWindow',
-      'replaySettings',
-      'schedules'
-    ]),
-    videoAttributeResultHook: 'filter:api.video.live.video-attribute.result',
-    lTags,
-    videoAttributes: {
-      ...videoInfo,
+    const localVideoCreator = new LocalVideoCreator({
+      channel: res.locals.videoChannel,
+      chapters: undefined,
+      fallbackChapters: {
+        fromDescription: false,
+        finalFallback: undefined
+      },
+      liveAttributes: pick(videoInfo, [
+        'saveReplay',
+        'permanentLive',
+        'latencyMode',
+        'dvrWindow',
+        'replaySettings',
+        'schedules'
+      ]),
+      videoAttributeResultHook: 'filter:api.video.live.video-attribute.result',
+      videoAttributes: {
+        ...videoInfo,
 
-      duration: 0,
-      state: VideoState.WAITING_FOR_LIVE,
-      isLive: true,
-      inputFilename: null
-    },
-    videoFile: undefined,
-    user: res.locals.oauth.token.User,
+        duration: 0,
+        state: VideoState.WAITING_FOR_LIVE,
+        isLive: true,
+        inputFilename: null
+      },
+      fileInput: undefined,
+      user: res.locals.oauth.token.User,
 
-    thumbnail: thumbnailfile
-      ? {
-        path: thumbnailfile.path,
-        automaticallyGenerated: false,
-        keepOriginal: false
+      thumbnail: thumbnailfile
+        ? {
+          path: thumbnailfile.path,
+          automaticallyGenerated: false,
+          keepOriginal: false
+        }
+        : {
+          path: ASSETS_PATH.DEFAULT_LIVE_BACKGROUND,
+          automaticallyGenerated: true,
+          keepOriginal: true
+        }
+    })
+
+    const { video } = await localVideoCreator.create()
+
+    auditLog.create(getAuditActorFromRes(res), () => buildVideoAuditEntity(video.toFormattedDetailsJSON()))
+
+    logger.info('Video live %s with uuid %s created.', videoInfo.name, video.uuid)
+
+    Hooks.runAction('action:api.live-video.created', { video, req, res })
+
+    return res.json({
+      video: {
+        id: video.id,
+        shortUUID: uuidToShort(video.uuid),
+        uuid: video.uuid
       }
-      : {
-        path: ASSETS_PATH.DEFAULT_LIVE_BACKGROUND,
-        automaticallyGenerated: true,
-        keepOriginal: true
-      }
+    })
   })
+}
 
-  const { video } = await localVideoCreator.create()
-
-  logger.info('Video live %s with uuid %s created.', videoInfo.name, video.uuid, lTags())
-
-  Hooks.runAction('action:api.live-video.created', { video, req, res })
-
-  return res.json({
-    video: {
-      id: video.id,
-      shortUUID: uuidToShort(video.uuid),
-      uuid: video.uuid
-    }
+function buildLiveAuditEntity (video: MVideo, videoLive: MVideoLiveWithSettingSchedules, replayPrivacy: number) {
+  return buildVideoLiveAuditEntity({
+    video,
+    saveReplay: videoLive.saveReplay,
+    replayPrivacy: replayPrivacy ?? null,
+    permanentLive: videoLive.permanentLive,
+    latencyMode: videoLive.latencyMode,
+    dvrWindow: videoLive.dvrWindow,
+    schedules: videoLive.LiveSchedules
   })
 }

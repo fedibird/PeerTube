@@ -1,5 +1,7 @@
+import { getVideoPasswordHeaderCandidates } from '@peertube/peertube-core-utils'
 import { HttpStatusCode, ServerErrorCode, UserRight, UserRightType, VideoPrivacy } from '@peertube/peertube-models'
 import { exists } from '@server/helpers/custom-validators/misc.js'
+import { BlocklistTargetAccount, getCachedMuteOfServer } from '@server/lib/blocklist.js'
 import { VideoLoadType, loadVideo } from '@server/lib/model-loaders/index.js'
 import { isUserQuotaValid } from '@server/lib/user.js'
 import { VideoTokensManager } from '@server/lib/video-tokens-manager.js'
@@ -12,12 +14,13 @@ import {
   MUserAccountUrl,
   MUserId,
   MVideo,
+  MVideoAP,
   MVideoAccountLight,
   MVideoFormattableDetails,
   MVideoFull,
   MVideoId,
   MVideoImmutable,
-  MVideoThumbnails,
+  MVideoThumbnailsBlacklist,
   MVideoUUID,
   MVideoWithBlacklist,
   MVideoWithRights
@@ -44,6 +47,10 @@ export async function doesVideoExist (id: number | string, res: Response, fetchT
       res.locals.videoAPI = video as MVideoFormattableDetails
       break
 
+    case 'ap':
+      res.locals.videoAP = video as MVideoAP
+      break
+
     case 'full':
       res.locals.videoFull = video as MVideoFull
       break
@@ -54,15 +61,15 @@ export async function doesVideoExist (id: number | string, res: Response, fetchT
 
     case 'none':
     case 'id':
-      res.locals.videoId = video as MVideoId
+      res.locals.videoId = video
       break
 
     case 'with-blacklist':
       res.locals.videoWithBlacklist = video as MVideoWithBlacklist
       break
 
-    case 'with-thumbnails':
-      res.locals.videoThumbnails = video as MVideoThumbnails
+    case 'with-thumbnails-blacklist':
+      res.locals.videoThumbnailsBlacklist = video as MVideoThumbnailsBlacklist
       break
 
     case 'with-rights':
@@ -115,6 +122,36 @@ export async function checkCanSeeVideo (options: {
   throw new Error('Unknown video privacy when checking video right ' + video.url)
 }
 
+// Videos of accounts or servers muted by the instance are hidden, except for moderators and the video managers
+// Uses the in memory mutes of the instance, so it doesn't add a database query for non muted videos
+export async function checkCanSeeVideoOfMutedOwner (options: {
+  req: Request
+  res: Response
+  video: MVideoId & { VideoChannel: { Account: BlocklistTargetAccount } }
+}) {
+  const { req, res, video } = options
+
+  const mute = await getCachedMuteOfServer(video.VideoChannel.Account)
+  if (!mute) return true
+
+  const user = res.locals.oauth?.token.User
+  if (user) {
+    const right = mute === 'server'
+      ? UserRight.MANAGE_SERVER_SERVERS_BLOCKLIST
+      : UserRight.MANAGE_SERVER_ACCOUNTS_BLOCKLIST
+
+    const videoWithRights = await getVideoWithRights(video as MVideoWithRights)
+    if (await canUserManageProtectedVideo({ user, req, video: videoWithRights, right })) return true
+  }
+
+  res.fail({
+    status: HttpStatusCode.NOT_FOUND_404,
+    message: 'Video not found'
+  })
+
+  return false
+}
+
 async function checkCanSeeUserAuthVideo (options: {
   req: Request
   res: Response
@@ -143,15 +180,16 @@ async function checkCanSeeUserAuthVideo (options: {
 
   const privacy = videoWithRights.privacy
 
-  if (privacy === VideoPrivacy.INTERNAL) {
-    // We know we have a user
-    return true
-  }
-
+  // Check the blacklist first: it applies to any privacy
   if (videoWithRights.isBlacklisted()) {
     if (await canUserManageProtectedVideo({ user, req, video: videoWithRights, right: UserRight.MANAGE_VIDEO_BLACKLIST })) return true
 
     return fail()
+  }
+
+  if (privacy === VideoPrivacy.INTERNAL) {
+    // We know we have a user
+    return true
   }
 
   if (privacy === VideoPrivacy.PRIVATE || privacy === VideoPrivacy.UNLISTED) {
@@ -199,7 +237,8 @@ async function checkCanSeePasswordProtectedVideo (options: {
     return false
   }
 
-  if (await VideoPasswordModel.isACorrectPassword({ videoId: video.id, password: videoPassword })) return true
+  const passwords = getVideoPasswordHeaderCandidates(videoPassword)
+  if (await VideoPasswordModel.isACorrectPassword({ videoId: video.id, passwords })) return true
 
   res.fail({
     status: HttpStatusCode.FORBIDDEN_403,
@@ -247,7 +286,7 @@ export async function checkCanAccessVideoStaticFiles (options: {
 }): Promise<boolean> {
   const { video, req, res } = options
 
-  if (!checkVideoTokenIfNeeded(req, res, video)) return false
+  if (!await checkVideoTokenIfNeeded(req, res, video)) return false
 
   return checkCanSeeVideo({ ...options, videoFileToken: res.locals.videoFileToken })
 }
@@ -263,7 +302,7 @@ export async function checkCanAccessVideoSourceFile (options: {
 
   let user = res.locals.oauth?.token.User
   if (!user) {
-    if (!checkVideoTokenIfNeeded(req, res, video)) return false
+    if (!await checkVideoTokenIfNeeded(req, res, video)) return false
 
     user = res.locals.videoFileToken?.user
   }
@@ -281,23 +320,22 @@ export async function checkCanAccessVideoSourceFile (options: {
   return false
 }
 
-function checkVideoTokenIfNeeded (req: Request, res: Response, video: MVideoUUID) {
+async function checkVideoTokenIfNeeded (req: Request, res: Response, video: MVideoUUID) {
   const videoFileToken = req.query.videoFileToken
+  if (!videoFileToken) return true
 
-  if (videoFileToken) {
-    if (VideoTokensManager.Instance.hasToken({ token: videoFileToken, videoUUID: video.uuid })) {
-      const user = VideoTokensManager.Instance.getUserFromToken({ token: videoFileToken })
+  const { valid, user } = await VideoTokensManager.Instance.resolveToken({ token: videoFileToken, videoUUID: video.uuid })
 
-      res.locals.videoFileToken = { user }
-    } else {
-      res.fail({
-        message: req.t('Invalid video file token'),
-        status: HttpStatusCode.FORBIDDEN_403
-      })
+  if (!valid) {
+    res.fail({
+      message: req.t('Invalid video file token'),
+      status: HttpStatusCode.FORBIDDEN_403
+    })
 
-      return false
-    }
+    return false
   }
+
+  res.locals.videoFileToken = { user }
 
   return true
 }

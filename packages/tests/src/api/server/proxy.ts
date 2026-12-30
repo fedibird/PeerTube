@@ -1,7 +1,6 @@
 /* oxlint-disable @typescript-eslint/no-unused-expressions,@typescript-eslint/require-await */
 
-import { expect } from 'chai'
-import { HttpStatusCode, HttpStatusCodeType, VideoPrivacy } from '@peertube/peertube-models'
+import { HttpStatusCode, HttpStatusCodeType, VideoImportState, VideoPrivacy } from '@peertube/peertube-models'
 import { areMockObjectStorageTestsDisabled } from '@peertube/peertube-node-utils'
 import {
   cleanupTests,
@@ -13,13 +12,15 @@ import {
   setDefaultVideoChannel,
   waitJobs
 } from '@peertube/peertube-server-commands'
+import { expectStartWith } from '@tests/shared/checks.js'
 import { FIXTURE_URLS } from '@tests/shared/fixture-urls.js'
-import { expectStartWith, expectNotStartWith } from '@tests/shared/checks.js'
 import { MockProxy } from '@tests/shared/mock-servers/mock-proxy.js'
+import { expect } from 'chai'
 
 describe('Test proxy', function () {
   let servers: PeerTubeServer[] = []
   let proxy: MockProxy
+  let proxyPort: number
 
   const goodEnv = { HTTP_PROXY: '' }
   const badEnv = { HTTP_PROXY: 'http://127.0.0.1:9000' }
@@ -29,7 +30,7 @@ describe('Test proxy', function () {
 
     proxy = new MockProxy()
 
-    const proxyPort = await proxy.initialize()
+    proxyPort = await proxy.initialize()
     servers = await createMultipleServers(2)
 
     goodEnv.HTTP_PROXY = 'http://127.0.0.1:' + proxyPort
@@ -140,6 +141,43 @@ describe('Test proxy', function () {
 
       await quickImport(HttpStatusCode.BAD_REQUEST_400)
     })
+
+    it('Should not leak the proxy credentials to the user when the import fails', async function () {
+      this.timeout(240000)
+
+      const credentials = { username: 'proxy_user', password: 'proxy_secret_password' }
+      proxy.requireCredentials(credentials)
+
+      try {
+        await servers[0].kill()
+        await servers[0].run(
+          getProxyConfig(`http://${credentials.username}:${credentials.password}@127.0.0.1:${proxyPort}`),
+          { autoEnableImportProxy: false }
+        )
+
+        // youtube-dl gets the video info using the proxy credentials, then the proxy refuses the download in the job
+        await servers[0].jobs.pauseJobQueue()
+        const { id } = await quickImport()
+
+        proxy.setRefuseRequests(true)
+        await servers[0].jobs.resumeJobQueue()
+        await waitJobs(servers)
+
+        const { data } = await servers[0].videoImports.listMyVideoImports({ id })
+        expect(data).to.have.lengthOf(1)
+
+        const videoImport = data[0]
+        expect(videoImport.state.id).to.equal(VideoImportState.FAILED)
+        expect(videoImport.error).to.be.a('string').and.not.be.empty
+
+        for (const secret of [ credentials.username, credentials.password ]) {
+          expect(videoImport.error).to.not.contain(secret)
+        }
+      } finally {
+        proxy.setRefuseRequests(false)
+        proxy.requireCredentials(undefined)
+      }
+    })
   })
 
   describe('Object storage', function () {
@@ -173,12 +211,7 @@ describe('Test proxy', function () {
       await servers[0].kill()
       await servers[0].run(objectStorage.getDefaultMockConfig(), { env: badEnv })
 
-      const { uuid } = await servers[0].videos.quickUpload({ name: 'video' })
-      await waitJobs(servers, { skipDelayed: true })
-
-      const video = await servers[0].videos.get({ id: uuid })
-
-      expectNotStartWith(video.files[0].fileUrl, objectStorage.getMockWebVideosBaseUrl())
+      await servers[0].videos.quickUpload({ name: 'video', expectedStatus: HttpStatusCode.INTERNAL_SERVER_ERROR_500 })
     })
 
     after(async function () {

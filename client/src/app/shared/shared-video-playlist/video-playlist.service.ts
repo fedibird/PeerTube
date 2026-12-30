@@ -3,11 +3,13 @@ import { inject, Injectable } from '@angular/core'
 import { AuthService, AuthUser, ComponentPaginationLight, RestExtractor, RestPagination, RestService, ServerService } from '@app/core'
 import { buildBulkObservable, objectToFormData } from '@app/helpers'
 import { NGX_LOADING_BAR_IGNORED } from '@ngx-loading-bar/http-client'
+import { arrayify } from '@peertube/peertube-core-utils'
 import {
   CachedVideoExistInPlaylist,
   CachedVideosExistInPlaylists,
   ResultList,
   VideoPlaylistElement as ServerVideoPlaylistElement,
+  Video,
   VideoChannelSummary,
   VideoExistInPlaylist,
   VideoPlaylistCreate,
@@ -20,8 +22,8 @@ import {
 } from '@peertube/peertube-models'
 import debug from 'debug'
 import { SortMeta } from 'primeng/api'
-import { merge, Observable, of, ReplaySubject, Subject } from 'rxjs'
-import { catchError, filter, map, share, switchMap, tap } from 'rxjs/operators'
+import { from, merge, Observable, of, ReplaySubject, Subject } from 'rxjs'
+import { catchError, concatMap, filter, map, share, switchMap, tap, toArray } from 'rxjs/operators'
 import { environment } from '../../../environments/environment'
 import { Account } from '../shared-main/account/account.model'
 import { AccountService } from '../shared-main/account/account.service'
@@ -33,6 +35,10 @@ import { VideoPlaylist } from './video-playlist.model'
 const debugLogger = debug('peertube:playlists:VideoPlaylistService')
 
 export type CachedPlaylist = VideoPlaylist | { id: number, displayName: string, videoChannel?: VideoChannelSummary }
+
+export type PlaylistElementToAdd = Omit<VideoPlaylistElementCreate, 'videoId'> & {
+  video: Pick<Video, 'id' | 'uuid'>
+}
 
 @Injectable({ providedIn: 'root' })
 export class VideoPlaylistService {
@@ -57,18 +63,16 @@ export class VideoPlaylistService {
   private myAccountPlaylistCacheRunning: Observable<ResultList<CachedPlaylist>>
   private myAccountPlaylistCacheSubject = new Subject<ResultList<CachedPlaylist>>()
 
+  // Caches belong to the logged in user: a response of a request made for another user must not fill them
+  private cacheGeneration = 0
+
   constructor () {
+    this.auth.loginChangedSource.subscribe(() => this.resetCaches())
+
     this.videoExistsInPlaylistObservable = merge(
       buildBulkObservable({
         time: 200,
-        bulkGet: (videoIds: number[]) => {
-          // We added a delay to the request, so ensure the user is still logged in
-          if (this.auth.isLoggedIn()) {
-            return this.doVideosExistInPlaylist(videoIds)
-          }
-
-          return of({})
-        },
+        bulkGet: (videoIds: number[]) => this.doVideosExistInPlaylistOfCurrentUser(videoIds),
         notifierObservable: this.videoExistsInPlaylistNotifier
       }).pipe(map(({ response }) => response)),
       this.videoExistsInPlaylistCacheSubject
@@ -146,7 +150,8 @@ export class VideoPlaylistService {
       search
     }).pipe(
       tap(result => {
-        if (!search) {
+        // The cache may have been reset during the request
+        if (!search && this.myAccountPlaylistCacheRunning === obs) {
           this.myAccountPlaylistCacheRunning = undefined
           this.myAccountPlaylistCache = result
         }
@@ -224,21 +229,33 @@ export class VideoPlaylistService {
       )
   }
 
-  addVideoInPlaylist (playlistId: number, body: VideoPlaylistElementCreate) {
+  // ---------------------------------------------------------------------------
+
+  addVideoInPlaylist (playlistId: number, elementsArg: PlaylistElementToAdd | PlaylistElementToAdd[]) {
     const url = VideoPlaylistService.BASE_VIDEO_PLAYLIST_URL + playlistId + '/videos'
 
-    return this.authHttp.post<{ videoPlaylistElement: { id: number } }>(url, body)
+    return from(arrayify(elementsArg))
       .pipe(
-        tap(res => {
-          const existsResult = this.videoExistsCache[body.videoId]
-          existsResult.push({
-            playlistId,
-            playlistElementId: res.videoPlaylistElement.id,
-            startTimestamp: body.startTimestamp,
-            stopTimestamp: body.stopTimestamp
-          })
+        concatMap(({ video, ...attributes }) => {
+          // Use the UUID: the server refuses the numeric id of an unlisted video we don't own
+          const body: VideoPlaylistElementCreate = { ...attributes, videoId: video.uuid }
 
-          this.runVideoExistsInPlaylistCheck(body.videoId)
+          return this.authHttp.post<{ videoPlaylistElement: { id: number } }>(url, body)
+            .pipe(map(res => ({ res, videoId: video.id, body })))
+        }),
+        tap(({ res, videoId, body }) => {
+          const existsResult = this.videoExistsCache[videoId]
+
+          if (existsResult) {
+            existsResult.push({
+              playlistId,
+              playlistElementId: res.videoPlaylistElement.id,
+              startTimestamp: body.startTimestamp,
+              stopTimestamp: body.stopTimestamp
+            })
+          }
+
+          this.runVideoExistsInPlaylistCheck(videoId)
 
           if (this.myAccountPlaylistCache) {
             const playlist = this.myAccountPlaylistCache.data.find(p => p.id === playlistId)
@@ -248,14 +265,29 @@ export class VideoPlaylistService {
             this.myAccountPlaylistCache.data = [ playlist, ...otherPlaylists ]
           }
         }),
+        map(({ res }) => res),
+        toArray(),
         catchError(err => this.restExtractor.handleError(err))
       )
   }
 
-  updateVideoOfPlaylist (playlistId: number, playlistElementId: number, body: VideoPlaylistElementUpdate, videoId: number) {
-    return this.authHttp.put(VideoPlaylistService.BASE_VIDEO_PLAYLIST_URL + playlistId + '/videos/' + playlistElementId, body)
+  updateVideoOfPlaylist (options: {
+    playlistId: number
+
+    elements: ({
+      playlistElementId: number
+      videoId: number
+    } & VideoPlaylistElementUpdate)[]
+  }) {
+    const { playlistId, elements } = options
+
+    return from(elements)
       .pipe(
-        tap(() => {
+        concatMap(({ playlistElementId, videoId, ...body }) => {
+          return this.authHttp.put(VideoPlaylistService.BASE_VIDEO_PLAYLIST_URL + playlistId + '/videos/' + playlistElementId, body)
+            .pipe(map(() => ({ playlistElementId, videoId, body })))
+        }),
+        tap(({ playlistElementId, videoId, body }) => {
           const existsResult = this.videoExistsCache[videoId]
 
           if (existsResult) {
@@ -267,16 +299,28 @@ export class VideoPlaylistService {
 
           this.runVideoExistsInPlaylistCheck(videoId)
         }),
+        toArray(),
         catchError(err => this.restExtractor.handleError(err))
       )
   }
 
-  removeVideoFromPlaylist (playlistId: number, playlistElementId: number, videoId?: number) {
-    return this.authHttp.delete(VideoPlaylistService.BASE_VIDEO_PLAYLIST_URL + playlistId + '/videos/' + playlistElementId)
-      .pipe(
-        tap(() => {
-          if (!videoId) return
+  removeElementsFromPlaylist (options: {
+    playlistId: number
 
+    elements: {
+      playlistElementId: number
+      videoId: number
+    }[]
+  }) {
+    const { playlistId, elements } = options
+
+    return from(elements)
+      .pipe(
+        concatMap(({ playlistElementId, videoId }) =>
+          this.authHttp.delete(VideoPlaylistService.BASE_VIDEO_PLAYLIST_URL + playlistId + '/videos/' + playlistElementId)
+            .pipe(map(() => ({ playlistElementId, videoId })))
+        ),
+        tap(({ playlistElementId, videoId }) => {
           if (this.videoExistsCache[videoId]) {
             this.videoExistsCache[videoId] = this.videoExistsCache[videoId]
               .filter(e => e.playlistElementId !== playlistElementId)
@@ -284,6 +328,7 @@ export class VideoPlaylistService {
 
           this.runVideoExistsInPlaylistCheck(videoId)
         }),
+        toArray(),
         catchError(err => this.restExtractor.handleError(err))
       )
   }
@@ -350,17 +395,20 @@ export class VideoPlaylistService {
     return obs
   }
 
-  runVideoExistsInPlaylistCheck (videoId: number) {
+  runVideoExistsInPlaylistCheck (videoIds: number | number[]) {
     debugLogger('Running playlist check.')
 
-    if (this.videoExistsCache[videoId]) {
-      debugLogger('Found cache for %d.', videoId)
+    for (const videoId of arrayify(videoIds)) {
+      if (this.videoExistsCache[videoId]) {
+        debugLogger('Found cache for %d.', videoId)
 
-      return this.videoExistsInPlaylistCacheSubject.next({ [videoId]: this.videoExistsCache[videoId] })
+        this.videoExistsInPlaylistCacheSubject.next({ [videoId]: this.videoExistsCache[videoId] })
+        continue
+      }
+
+      debugLogger('Fetching from network for %d.', videoId)
+      this.videoExistsInPlaylistNotifier.next(videoId)
     }
-
-    debugLogger('Fetching from network for %d.', videoId)
-    return this.videoExistsInPlaylistNotifier.next(videoId)
   }
 
   extractPlaylists (result: ResultList<VideoPlaylistServerModel>) {
@@ -402,6 +450,15 @@ export class VideoPlaylistService {
       )
   }
 
+  private resetCaches () {
+    this.cacheGeneration++
+
+    this.videoExistsCache = {}
+
+    this.myAccountPlaylistCache = undefined
+    this.myAccountPlaylistCacheRunning = undefined
+  }
+
   doVideosExistInPlaylist (videoIds: number[]): Observable<VideosExistInPlaylists> {
     const url = VideoPlaylistService.MY_VIDEO_PLAYLIST_URL + 'videos-exist'
 
@@ -410,5 +467,16 @@ export class VideoPlaylistService {
 
     return this.authHttp.get<VideoExistInPlaylist>(url, { params, context: new HttpContext().set(NGX_LOADING_BAR_IGNORED, true) })
       .pipe(catchError(err => this.restExtractor.handleError(err)))
+  }
+
+  private doVideosExistInPlaylistOfCurrentUser (videoIds: number[]): Observable<VideosExistInPlaylists> {
+    if (!this.auth.isLoggedIn()) return of({})
+
+    const generation = this.cacheGeneration
+
+    return this.doVideosExistInPlaylist(videoIds)
+      .pipe(
+        switchMap(result => generation === this.cacheGeneration ? of(result) : this.doVideosExistInPlaylistOfCurrentUser(videoIds))
+      )
   }
 }

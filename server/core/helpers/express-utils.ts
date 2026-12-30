@@ -1,14 +1,19 @@
-import { NSFWFlag, VideosCommonQuery } from '@peertube/peertube-models'
+import { forceNumber, getAllAIUsages } from '@peertube/peertube-core-utils'
+import { HttpStatusCode, NSFWFlag, VideoAIUsageType, VideosCommonQuery } from '@peertube/peertube-models'
 import { getLowercaseExtension } from '@peertube/peertube-node-utils'
 import express, { RequestHandler } from 'express'
 import multer, { diskStorage } from 'multer'
+import { Duplex, Readable } from 'stream'
+import { pipeline } from 'stream/promises'
 import { CONFIG } from '../initializers/config.js'
 import { REMOTE_SCHEME } from '../initializers/constants.js'
 import { isArray } from './custom-validators/misc.js'
-import { logger } from './logger.js'
+import { deleteFileAndCatch } from './fs.js'
+import { createLogger } from './logger.js'
 import { generateRandomString } from './utils.js'
 import { getExtFromMimetype } from './video.js'
-import { deleteFileAndCatch } from './fs.js'
+
+const logger = createLogger()
 
 // ---------------------------------------------------------------------------
 // Extract NSFW Filters options to list videos
@@ -83,6 +88,23 @@ function buildNSFWFlagsExcluded (options: {
 }
 
 // ---------------------------------------------------------------------------
+// Extract AI usage filter to list videos
+// ---------------------------------------------------------------------------
+
+export function buildAIUsageFilters (options: {
+  req?: express.Request
+  res?: express.Response
+} = {}): { aiUsageOneOf: VideoAIUsageType[] } {
+  const query = options.req?.query.aiUsageOneOf as VideosCommonQuery['aiUsageOneOf']
+  if (query && query.length !== 0) return { aiUsageOneOf: query }
+
+  const hidden = options.res?.locals.oauth?.token.User.aiUsagesHidden
+  if (!hidden || hidden.length === 0) return { aiUsageOneOf: undefined }
+
+  return { aiUsageOneOf: getAllAIUsages().filter(v => !hidden.includes(v)) }
+}
+
+// ---------------------------------------------------------------------------
 
 export function cleanUpReqFiles (req: express.Request) {
   const filesObject = req.files
@@ -116,7 +138,10 @@ export function getHostWithPort (host: string) {
 export function createReqFiles (
   fieldNames: string[],
   mimeTypes: { [id: string]: string | string[] },
-  destination = CONFIG.STORAGE.TMP_DIR
+  destination = CONFIG.STORAGE.TMP_DIR,
+  // Called before storing each file, with the text fields sent before it in req.body
+  fileFilter?: (req: express.Request, file: Express.Multer.File, cb: (err: Error, result: boolean) => void) => void,
+  limits?: multer.Options['limits']
 ): RequestHandler {
   const storage = diskStorage({
     destination: (req, file, cb) => {
@@ -136,7 +161,15 @@ export function createReqFiles (
     })
   }
 
-  return multer({ storage, defParamCharset: 'utf8' }).fields(fields)
+  return multer({ storage, fileFilter: wrapFileFilter(fileFilter), limits, defParamCharset: 'utf8' }).fields(fields)
+}
+
+export function getMulterErrorStatus (err: unknown) {
+  if (!(err instanceof multer.MulterError)) return undefined
+
+  if (err.code === 'LIMIT_FILE_SIZE') return HttpStatusCode.PAYLOAD_TOO_LARGE_413
+
+  return HttpStatusCode.BAD_REQUEST_400
 }
 
 export function createAnyReqFiles (
@@ -153,7 +186,38 @@ export function createAnyReqFiles (
     }
   })
 
-  return multer({ storage, fileFilter }).any()
+  return multer({ storage, fileFilter: wrapFileFilter(fileFilter) }).any()
+}
+
+// Multer calls the file filter outside of any try/catch
+function wrapFileFilter (
+  fileFilter: (
+    req: express.Request,
+    file: Express.Multer.File,
+    cb: (err: Error, result: boolean) => void
+  ) => void
+) {
+  if (!fileFilter) return undefined
+
+  return (req: express.Request, file: Express.Multer.File, cb: (err: Error, result?: boolean) => void) => {
+    let called = false
+
+    const callbackOnce = (err: Error, result?: boolean) => {
+      if (called) return
+      called = true
+
+      cb(err, result)
+    }
+
+    try {
+      fileFilter(req, file, callbackOnce)
+    } catch (err) {
+      // Most likely an invalid request body
+      if (err && !err.status) err.status = HttpStatusCode.BAD_REQUEST_400
+
+      callbackOnce(err, false)
+    }
+  }
 }
 
 export function isUserAbleToSearchRemoteURI (res: express.Response) {
@@ -171,6 +235,62 @@ export function getAuthUser (res: express.Response) {
   return res.locals.oauth
     ? res.locals.oauth.token.User
     : undefined
+}
+
+// Only supports a single "bytes=start-end" range
+export function parseRangeHeader (rangeHeader: string | undefined, size: number):
+  | { start: number, end: number }
+  | 'unsatisfiable'
+  | undefined
+{
+  if (!rangeHeader) return undefined
+
+  const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader)
+  if (!match || (!match[1] && !match[2])) return undefined
+
+  const [ , rawStart, rawEnd ] = match
+
+  let start: number
+  let end: number
+
+  if (rawStart === '') {
+    start = Math.max(size - forceNumber(rawEnd), 0)
+
+    end = size - 1
+  } else {
+    start = forceNumber(rawStart)
+
+    end = rawEnd === ''
+      ? size - 1 :
+      Math.min(forceNumber(rawEnd), size - 1)
+  }
+
+  if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= size) {
+    return 'unsatisfiable'
+  }
+
+  return { start, end }
+}
+
+// Pipe streams to the HTTP response, ignoring the errors emitted when the client aborts the request
+export async function pipelineToResponse (options: {
+  streams: (Readable | Duplex)[]
+  res: express.Response
+  logLabel: string
+}) {
+  const { streams, res, logLabel } = options
+
+  try {
+    await pipeline([ ...streams, res ])
+  } catch (err) {
+    // The client can close the connection at any time: this is not a server error
+    if ([ 'ERR_STREAM_PREMATURE_CLOSE', 'ECONNRESET', 'EPIPE' ].includes(err.code)) {
+      logger.debug(`Client aborted ${logLabel}`, { err })
+      return
+    }
+
+    throw err
+  }
 }
 
 // ---------------------------------------------------------------------------

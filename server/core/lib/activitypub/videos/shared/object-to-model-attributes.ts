@@ -7,6 +7,7 @@ import {
   ActivitySensitiveTagObject,
   ActivityTagObject,
   ActivityUrlObject,
+  ActivityVideoFileMetadataUrlObject,
   ActivityVideoUrlObject,
   NSFWFlag,
   stringToNSFWFlag,
@@ -20,6 +21,7 @@ import {
 } from '@peertube/peertube-models'
 import { AttributesOnly } from '@peertube/peertube-typescript-utils'
 import { hasAPPublic } from '@server/helpers/activity-pub-utils.js'
+import { isActivityPubUrlValid } from '@server/helpers/custom-validators/activitypub/misc.js'
 import { isAPVideoFileUrlMetadataObject } from '@server/helpers/custom-validators/activitypub/videos.js'
 import { exists, isArray } from '@server/helpers/custom-validators/misc.js'
 import { isVideoFileInfoHashValid } from '@server/helpers/custom-validators/videos.js'
@@ -38,10 +40,11 @@ import {
   MVideo,
   MVideoFile,
   MVideoId,
-  MVideoLive
+  MVideoLive,
+  MVideoUUID
 } from '@server/types/models/index.js'
 import { decode as magnetUriDecode } from 'magnet-uri'
-import { basename, extname } from 'path'
+import { basename } from 'path'
 import { getDurationFromActivityStream } from '../../activity.js'
 
 export function getTagsFromObject (videoObject: VideoObject) {
@@ -60,18 +63,17 @@ export function getFileAttributesFromUrl (
   const fileUrlObjects = urls.filter(u => isAPVideoUrlObject(u))
   if (fileUrlObjects.length === 0) return []
 
-  const attributes: FilteredModelAttributes<VideoFileModel>[] = []
+  const metadataIndex = buildMetadataIndex(urls)
+  const magnetIndex = buildMagnetIndex(urls)
+
+  const result: { file: FilteredModelAttributes<VideoFileModel>, infoHash: string }[] = []
+
   for (const fileUrlObject of fileUrlObjects) {
     // Fetch associated metadata url, if any
-    const metadata = urls.filter(isAPVideoFileUrlMetadataObject)
-      .find(u => {
-        return u.height === fileUrlObject.height &&
-          u.fps === fileUrlObject.fps &&
-          u.rel.includes(fileUrlObject.mediaType)
-      })
+    const metadata = findMetadata(metadataIndex, fileUrlObject)
 
     const extname = getExtFromMimetype(MIMETYPES.VIDEO.MIMETYPE_EXT, fileUrlObject.mediaType)
-    const resolution = fileUrlObject.height
+    const resolution = Math.min(fileUrlObject.height ?? Infinity, fileUrlObject.width ?? Infinity)
 
     const [ videoId, videoStreamingPlaylistId ] = isStreamingPlaylist(videoOrPlaylist)
       ? [ null, videoOrPlaylist.id ]
@@ -79,7 +81,7 @@ export function getFileAttributesFromUrl (
 
     const fileUrl = fileUrlObject.href
     const existingFile = oldFiles.find(f => f.fileUrl === fileUrl)
-    const { torrentFilename, infoHash, torrentUrl } = getTorrentRelatedInfo({ videoOrPlaylist, urls, fileUrlObject, existingFile })
+    const { torrentFilename, infoHash, torrentUrl } = getTorrentRelatedInfo({ videoOrPlaylist, magnetIndex, fileUrlObject, existingFile })
 
     const attribute: Partial<AttributesOnly<MVideoFile>> = {
       extname,
@@ -99,7 +101,6 @@ export function getFileAttributesFromUrl (
       filename: basename(fileUrl),
       fileUrl,
 
-      infoHash,
       torrentFilename,
       torrentUrl,
 
@@ -111,10 +112,10 @@ export function getFileAttributesFromUrl (
       videoStreamingPlaylistId
     }
 
-    attributes.push(attribute)
+    result.push({ file: attribute, infoHash })
   }
 
-  return attributes
+  return result
 }
 
 function buildFileFormatFlags (fileUrl: ActivityVideoUrlObject, isStreamingPlaylist: boolean) {
@@ -160,17 +161,20 @@ function buildFileStreams (fileUrl: ActivityVideoUrlObject, resolution: number) 
 
 // ---------------------------------------------------------------------------
 
-export function getStreamingPlaylistAttributesFromObject (video: MVideoId, videoObject: VideoObject) {
+export function getStreamingPlaylistAttributesFromObject (video: MVideoId & MVideoUUID, videoObject: VideoObject) {
   const playlistUrls = videoObject.url.filter(u => isAPStreamingPlaylistUrlObject(u))
   if (playlistUrls.length === 0) return []
 
-  const attributes: (FilteredModelAttributes<VideoStreamingPlaylistModel> & { tagAPObject?: ActivityTagObject[] })[] = []
+  const result: {
+    playlist: FilteredModelAttributes<VideoStreamingPlaylistModel>
+    tags?: ActivityTagObject[]
+    infoHashes: string[]
+  }[] = []
+
   for (const playlistUrlObject of playlistUrls) {
     const segmentsSha256UrlObject = playlistUrlObject.tag.find(isAPPlaylistSegmentHashesUrlObject)
 
-    const files = playlistUrlObject.tag.filter(u => isAPVideoUrlObject(u))
-
-    const attribute = {
+    const playlist = {
       type: VideoStreamingPlaylistType.HLS,
 
       playlistFilename: basename(playlistUrlObject.href),
@@ -181,18 +185,26 @@ export function getStreamingPlaylistAttributesFromObject (video: MVideoId, video
         : null,
 
       segmentsSha256Url: segmentsSha256UrlObject?.href ?? null,
-
-      p2pMediaLoaderInfohashes: VideoStreamingPlaylistModel.buildP2PMediaLoaderInfoHashes(playlistUrlObject.href, files),
       p2pMediaLoaderPeerVersion: P2P_MEDIA_LOADER_PEER_VERSION,
-      videoId: video.id,
-
-      tagAPObject: playlistUrlObject.tag
+      videoId: video.id
     }
 
-    attributes.push(attribute)
+    result.push({
+      playlist,
+
+      tags: playlistUrlObject.tag,
+
+      // Persisted into the dedicated infohash table once the playlist is upserted (see setStreamingPlaylists)
+      infoHashes: VideoStreamingPlaylistModel.buildP2PMediaLoaderInfoHashes(
+        video.uuid,
+        playlistUrlObject.tag
+          .filter(u => isAPVideoUrlObject(u))
+          .map(f => ({ resolution: Math.min(f.height ?? Infinity, f.width ?? Infinity) }))
+      )
+    })
   }
 
-  return attributes
+  return result
 }
 
 export function getLiveAttributesFromObject (video: MVideoId, videoObject: VideoObject) {
@@ -229,7 +241,7 @@ export function getCaptionAttributesFromObject (video: MVideoId, videoObject: Vi
       m3u8Filename: VideoCaptionModel.generateM3U8Filename(filename),
       m3u8Url: url.find(u => u.mediaType === 'application/x-mpegURL')?.href,
       cached: false
-    } as Partial<AttributesOnly<VideoCaptionModel>>
+    }
   })
 }
 
@@ -240,9 +252,11 @@ export function getStoryboardAttributeFromObject (video: MVideoId, videoObject: 
   if (!storyboard) return undefined
 
   const url = arrayify(storyboard.url).find(u => MIMETYPES.IMAGE.MIMETYPE_EXT[u.mediaType])
+  if (!url) return undefined
 
   return {
-    filename: generateImageFilename(extname(url.href)),
+    // Derive the extension from the validated mediaType, not the remote URL
+    filename: generateImageFilename(getExtFromMimetype(MIMETYPES.IMAGE.MIMETYPE_EXT, url.mediaType)),
     totalHeight: url.height,
     totalWidth: url.width,
     spriteHeight: url.tileHeight,
@@ -292,6 +306,10 @@ export function getVideoAttributesFromObject (videoChannel: MChannelId, videoObj
 
     commentsPolicy: videoObject.commentsPolicy,
 
+    recommendationScope: videoObject.recommendationScope,
+    aiUsage: videoObject.aiUsage,
+    commercialContent: videoObject.commercialContent,
+
     downloadEnabled: videoObject.downloadEnabled,
     waitTranscoding: videoObject.waitTranscoding,
     isLive: videoObject.isLiveBroadcast,
@@ -315,6 +333,7 @@ export function getVideoAttributesFromObject (videoChannel: MChannelId, videoObj
       : VideoEmbedPrivacyPolicy.REMOTE_RESTRICTIONS,
 
     updatedAt: new Date(videoObject.updated),
+    remoteUpdatedAt: new Date(videoObject.updated),
     views: videoObject.views,
     downloads: videoObject.downloads || 0,
     remote: true,
@@ -325,6 +344,45 @@ export function getVideoAttributesFromObject (videoChannel: MChannelId, videoObj
 // ---------------------------------------------------------------------------
 // Private
 // ---------------------------------------------------------------------------
+
+// Pre-built indexes so getFileAttributesFromUrl stays O(n) in the number of attacker-controlled url entries
+function buildMetadataIndex (urls: (ActivityTagObject | ActivityUrlObject)[]) {
+  const index = new Map<string, ActivityVideoFileMetadataUrlObject[]>()
+
+  for (const url of urls) {
+    if (!isAPVideoFileUrlMetadataObject(url)) continue
+
+    const key = `${url.height}-${url.fps}`
+
+    const existing = index.get(key)
+    if (existing) existing.push(url)
+    else index.set(key, [ url ])
+  }
+
+  return index
+}
+
+function findMetadata (
+  metadataIndex: Map<string, ActivityVideoFileMetadataUrlObject[]>,
+  fileUrlObject: ActivityVideoUrlObject
+) {
+  const candidates = metadataIndex.get(`${fileUrlObject.height}-${fileUrlObject.fps}`)
+  if (!candidates) return undefined
+
+  return candidates.find(u => u.rel.includes(fileUrlObject.mediaType))
+}
+
+function buildMagnetIndex (urls: (ActivityTagObject | ActivityUrlObject)[]) {
+  const index = new Map<number, ActivityMagnetUrlObject>()
+
+  for (const url of urls) {
+    if (!isAPMagnetUrlObject(url)) continue
+
+    if (!index.has(url.height)) index.set(url.height, url)
+  }
+
+  return index
+}
 
 function isAPVideoUrlObject (url: any): url is ActivityVideoUrlObject {
   return !!MIMETYPES.AP_VIDEO.MIMETYPE_EXT[url.mediaType]
@@ -352,15 +410,14 @@ function isAPSensitiveTagObject (tag: any): tag is ActivitySensitiveTagObject {
 
 function getTorrentRelatedInfo (options: {
   videoOrPlaylist: MVideo | MStreamingPlaylistVideo
-  urls: (ActivityTagObject | ActivityUrlObject)[]
+  magnetIndex: Map<number, ActivityMagnetUrlObject>
   fileUrlObject: ActivityVideoUrlObject
   existingFile?: MVideoFile
 }) {
-  const { urls, fileUrlObject, videoOrPlaylist, existingFile } = options
+  const { magnetIndex, fileUrlObject, videoOrPlaylist, existingFile } = options
 
   // Fetch associated magnet uri
-  const magnet = urls.filter(isAPMagnetUrlObject)
-    .find(u => u.height === fileUrlObject.height)
+  const magnet = magnetIndex.get(fileUrlObject.height)
 
   if (!magnet) {
     return {
@@ -375,9 +432,13 @@ function getTorrentRelatedInfo (options: {
     throw new Error('Info hash is not valid in magnet URI ' + magnet.href)
   }
 
-  const torrentUrl = Array.isArray(magnetParsed.xs)
+  const xs = Array.isArray(magnetParsed.xs)
     ? magnetParsed.xs[0]
     : magnetParsed.xs
+
+  const torrentUrl = isActivityPubUrlValid(xs)
+    ? xs
+    : null
 
   return {
     torrentUrl,

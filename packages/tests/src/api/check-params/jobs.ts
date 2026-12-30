@@ -1,6 +1,5 @@
 /* oxlint-disable @typescript-eslint/no-unused-expressions,@typescript-eslint/require-await */
 
-import { checkBadCountPagination, checkBadSort, checkBadStartPagination } from '@tests/shared/checks.js'
 import { HttpStatusCode } from '@peertube/peertube-models'
 import {
   cleanupTests,
@@ -10,6 +9,7 @@ import {
   PeerTubeServer,
   setAccessTokensToServers
 } from '@peertube/peertube-server-commands'
+import { checkBadCountPagination, checkBadSort, checkBadStartPagination } from '@tests/shared/checks.js'
 
 describe('Test jobs API validators', function () {
   const path = '/api/v1/jobs/failed'
@@ -106,15 +106,78 @@ describe('Test jobs API validators', function () {
       }
     })
 
-    it('Should succeed with the correct params', async function () {
+    it('Should fail with invalid process roles', async function () {
       for (const command of commands) {
-        await makePostBodyRequest({
-          url: server.url,
-          path: '/api/v1/jobs/' + command,
-          token: server.accessToken,
-          expectedStatus: HttpStatusCode.NO_CONTENT_204
-        })
+        for (const processRoles of [ 'primary', [], [ 'toto' ], [ 'primary', 'toto' ] ]) {
+          await makePostBodyRequest({
+            url: server.url,
+            path: '/api/v1/jobs/' + command,
+            token: server.accessToken,
+            fields: { processRoles },
+            expectedStatus: HttpStatusCode.BAD_REQUEST_400
+          })
+        }
       }
+    })
+
+    it('Should succeed with the correct params', async function () {
+      const fieldsList = [
+        {},
+        { processRoles: [ 'primary' ] },
+        { processRoles: [ 'secondary' ] },
+        { processRoles: [ 'primary', 'secondary' ] }
+      ]
+
+      for (const command of commands) {
+        for (const fields of fieldsList) {
+          await makePostBodyRequest({
+            url: server.url,
+            path: '/api/v1/jobs/' + command,
+            token: server.accessToken,
+            fields,
+            expectedStatus: HttpStatusCode.NO_CONTENT_204
+          })
+        }
+      }
+    })
+  })
+
+  describe('When cancelling a job', function () {
+    const path = '/api/v1/jobs/video-transcoding/123/cancel'
+
+    it('Should fail with a non authenticated user', async function () {
+      await makePostBodyRequest({
+        url: server.url,
+        path,
+        expectedStatus: HttpStatusCode.UNAUTHORIZED_401
+      })
+    })
+
+    it('Should fail with a non admin user', async function () {
+      await makePostBodyRequest({
+        url: server.url,
+        path,
+        token: userAccessToken,
+        expectedStatus: HttpStatusCode.FORBIDDEN_403
+      })
+    })
+
+    it('Should fail with a bad job type', async function () {
+      await makePostBodyRequest({
+        url: server.url,
+        path: '/api/v1/jobs/not-a-job-type/123/cancel',
+        token: server.accessToken,
+        expectedStatus: HttpStatusCode.BAD_REQUEST_400
+      })
+    })
+
+    it('Should fail when the job does not exist', async function () {
+      await makePostBodyRequest({
+        url: server.url,
+        path: '/api/v1/jobs/video-transcoding/9999999/cancel',
+        token: server.accessToken,
+        expectedStatus: HttpStatusCode.NOT_FOUND_404
+      })
     })
   })
 

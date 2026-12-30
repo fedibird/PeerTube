@@ -1,11 +1,13 @@
 /* oxlint-disable @typescript-eslint/no-unused-expressions,@typescript-eslint/require-await */
 
-import { buildAbsoluteFixturePath, root } from '@peertube/peertube-node-utils'
-import { execPromise } from '@peertube/peertube-server/core/helpers/core-utils.js'
-import { processImage } from '@peertube/peertube-server/core/helpers/image-utils.js'
+import { HttpStatusCode } from '@peertube/peertube-models'
+import { buildAbsoluteFixturePath, execPromise, root } from '@peertube/peertube-node-utils'
+import { isDecodableImageExtension, processImage, processSVG } from '@peertube/peertube-server/core/helpers/image-utils.js'
+import { CONSTRAINTS_FIELDS, MIMETYPES } from '@peertube/peertube-server/core/initializers/constants.js'
 import { expect } from 'chai'
-import { remove } from 'fs-extra/esm'
-import { readFile } from 'fs/promises'
+import { ensureDir, remove } from 'fs-extra/esm'
+import { readFile, writeFile } from 'fs/promises'
+import { tmpdir } from 'os'
 import { join } from 'path'
 import sharp from 'sharp'
 
@@ -117,7 +119,211 @@ describe('Image helpers', function () {
     expect(metadata.pages).to.equal(1)
   })
 
+  it('Should refuse to process a SVG file with processImage()', async function () {
+    const input = join(tmpdir(), 'not-really-an-image.svg')
+    await writeFile(input, '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+
+    try {
+      await processImage({ path: input, destination: join(imageDestDir, 'out.svg'), keepOriginal: true })
+      expect.fail('Should not process a SVG file with processImage()')
+    } catch (err) {
+      expect(err.message).to.contain('processSVG')
+    } finally {
+      await remove(input)
+    }
+  })
+
+  it('Should refuse to decode a SVG file disguised as a jpg file', async function () {
+    await ensureDir(imageDestDir)
+
+    const input = join(imageDestDir, 'svg-disguised-as.jpg')
+    await writeFile(input, '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>')
+
+    try {
+      await processImage({ path: input, destination: imageDestJPG, newSize: thumbnailSize, keepOriginal: true })
+      expect.fail('Should not decode a SVG file disguised as a jpg file')
+    } catch (err) {
+      expect(err.message).to.contain('unsupported image format')
+      expect(err.status).to.equal(HttpStatusCode.BAD_REQUEST_400)
+    } finally {
+      await remove(input)
+    }
+  })
+
+  it('Should process webp', async function () {
+    const input = buildAbsoluteFixturePath('avatar.webp')
+    const dest = join(imageDestDir, 'avatar.webp')
+
+    await processImage({ path: input, destination: dest, newSize: { width: 48, height: 48 }, keepOriginal: true })
+
+    const metadata = await sharp(await readFile(dest)).metadata()
+    expect(metadata.format).to.equal('webp')
+    expect(metadata.width).to.equal(48)
+  })
+
+  it('Should process avif and tiff', async function () {
+    await ensureDir(imageDestDir)
+
+    const source = buildAbsoluteFixturePath('custom-thumbnail-big.jpg')
+
+    for (const ext of [ '.avif', '.tiff' ]) {
+      const input = join(imageDestDir, 'source' + ext)
+      await sharp(source).toFile(input)
+
+      const dest = join(imageDestDir, 'from-' + ext.slice(1) + '.jpg')
+      await processImage({ path: input, destination: dest, newSize: thumbnailSize, keepOriginal: true })
+
+      const metadata = await sharp(await readFile(dest)).metadata()
+      expect(metadata.format).to.equal('jpeg')
+      expect(metadata.width).to.equal(thumbnailSize.width)
+    }
+  })
+
+  it('Should refuse an image over the pixel limit', async function () {
+    this.timeout(60000)
+
+    await ensureDir(imageDestDir)
+
+    const input = join(imageDestDir, 'too-many-pixels.png')
+    await sharp({ create: { width: 10000, height: 10000, channels: 3, background: 'red' } }).png().toFile(input)
+
+    try {
+      await processImage({ path: input, destination: imageDestJPG, newSize: thumbnailSize, keepOriginal: true })
+      expect.fail('Should not process an image over the pixel limit')
+    } catch (err) {
+      expect(err.message).to.contain('pixel limit')
+      expect(err.status).to.equal(HttpStatusCode.BAD_REQUEST_400)
+    } finally {
+      await remove(input)
+    }
+  })
+
+  it('Should refuse a destination without an image extension', async function () {
+    const input = buildAbsoluteFixturePath('avatar.png')
+
+    for (const ext of [ '.html', '.svg', '' ]) {
+      try {
+        await processImage({ path: input, destination: join(imageDestDir, 'avatar' + ext), newSize: { width: 48, height: 48 }, keepOriginal: true })
+        expect.fail('Should not process an image to a ' + ext + ' file')
+      } catch (err) {
+        expect(err.message).to.not.contain('Should not process')
+      }
+    }
+  })
+
+  it('Should be able to decode all accepted image extensions', async function () {
+    const extensions = [
+      ...Object.values(MIMETYPES.IMAGE.MIMETYPE_EXT),
+      ...Object.values(MIMETYPES.LOGO_IMAGE.MIMETYPE_EXT),
+      ...CONSTRAINTS_FIELDS.VIDEOS.IMAGE.EXTNAME,
+      ...CONSTRAINTS_FIELDS.VIDEO_PLAYLISTS.IMAGE.EXTNAME,
+      ...CONSTRAINTS_FIELDS.ACTORS.IMAGE.EXTNAME,
+      ...CONSTRAINTS_FIELDS.LOGO.IMAGE.EXTNAME
+    ].filter(ext => ext !== '.svg') // SVG files are sanitized, not decoded
+
+    for (const ext of extensions) {
+      expect(isDecodableImageExtension(ext), ext).to.be.true
+    }
+  })
+
   after(async function () {
     await remove(imageDestDir)
+  })
+})
+
+describe('SVG sanitization', function () {
+  const svgDir = join(tmpdir(), 'test-svg')
+  const svgSrc = join(svgDir, 'input.svg')
+  const svgDest = join(svgDir, 'output.svg')
+
+  async function sanitize (content: string) {
+    await ensureDir(svgDir)
+    await writeFile(svgSrc, content)
+
+    await processSVG({ path: svgSrc, destination: svgDest })
+
+    return readFile(svgDest, 'utf-8')
+  }
+
+  it('Should remove script tags', async function () {
+    const result = await sanitize(
+      '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><circle cx="5" cy="5" r="5"/></svg>'
+    )
+
+    expect(result).to.not.contain('script')
+    expect(result).to.not.contain('alert')
+    expect(result).to.contain('circle')
+  })
+
+  it('Should remove event handler attributes', async function () {
+    const result = await sanitize(
+      '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="10" height="10" onclick="alert(2)"/></svg>'
+    )
+
+    expect(result).to.not.contain('onload')
+    expect(result).to.not.contain('onclick')
+    expect(result).to.not.contain('alert')
+    expect(result).to.contain('rect')
+  })
+
+  it('Should remove foreignObject that can embed arbitrary HTML', async function () {
+    const result = await sanitize(
+      '<svg xmlns="http://www.w3.org/2000/svg">' +
+        '<foreignObject width="100" height="100"><body xmlns="http://www.w3.org/1999/xhtml"><img src=x onerror="alert(1)"></body></foreignObject>' +
+        '</svg>'
+    )
+
+    expect(result).to.not.contain('foreignObject')
+    expect(result).to.not.contain('onerror')
+    expect(result).to.not.contain('alert')
+  })
+
+  it('Should remove javascript: hrefs', async function () {
+    const result = await sanitize(
+      '<svg xmlns="http://www.w3.org/2000/svg">' +
+        '<a href="javascript:alert(1)"><text x="0" y="0">click</text></a>' +
+        '<use xlink:href="javascript:alert(2)"/>' +
+        '</svg>'
+    )
+
+    // oxlint-disable-next-line no-script-url
+    expect(result).to.not.contain('javascript:')
+    expect(result).to.not.contain('alert')
+  })
+
+  it('Should remove animation elements that can inject event handlers', async function () {
+    const result = await sanitize(
+      '<svg xmlns="http://www.w3.org/2000/svg">' +
+        '<rect width="10" height="10"><set attributeName="onload" to="alert(1)"/></rect>' +
+        '<animate attributeName="href" to="javascript:alert(2)"/>' +
+        '</svg>'
+    )
+
+    expect(result).to.not.contain('animate')
+    expect(result.toLowerCase()).to.not.contain('<set')
+    expect(result).to.not.contain('alert')
+    // oxlint-disable-next-line no-script-url
+    expect(result).to.not.contain('javascript:')
+  })
+
+  it('Should keep valid SVG content and case sensitive attributes', async function () {
+    const input = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">' +
+      '<defs><linearGradient id="g" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#fff"/></linearGradient></defs>' +
+      '<path d="M10 10 H 90 V 90 H 10 Z" fill="url(#g)" stroke="#000"/>' +
+      '<circle cx="50" cy="50" r="40"/>' +
+      '</svg>'
+
+    const result = await sanitize(input)
+
+    expect(result).to.contain('viewBox="0 0 100 100"')
+    expect(result).to.contain('linearGradient')
+    expect(result).to.contain('gradientUnits="userSpaceOnUse"')
+    expect(result).to.contain('d="M10 10 H 90 V 90 H 10 Z"')
+    expect(result).to.contain('fill="url(#g)"')
+    expect(result).to.contain('circle')
+  })
+
+  after(async function () {
+    await remove(svgDir)
   })
 })

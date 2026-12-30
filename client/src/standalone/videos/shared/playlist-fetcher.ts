@@ -1,12 +1,13 @@
 import { HttpStatusCode, ResultList, VideoPlaylistElement } from '@peertube/peertube-models'
 import { logger } from '../../../root-helpers'
 import { AuthHTTP } from './auth-http'
+import { buildResponseError, parseJSONResponse } from './http-response'
 import { getBackendUrl } from './url'
 
+export const PLAYLIST_FETCH_ERROR = 'We cannot fetch the playlist. Please try again later.'
+
 export class PlaylistFetcher {
-
   constructor (private readonly http: AuthHTTP) {
-
   }
 
   async loadPlaylist (playlistId: string) {
@@ -19,17 +20,19 @@ export class PlaylistFetcher {
     try {
       playlistResponse = await playlistPromise
       isResponseOk = playlistResponse.status === HttpStatusCode.OK_200
-    } catch (err) {
+    } catch (err: any) {
       logger.error(err)
       isResponseOk = false
     }
 
     if (!isResponseOk) {
       if (playlistResponse?.status === HttpStatusCode.NOT_FOUND_404) {
-        throw new Error('This playlist does not exist.')
+        throw new Error('This playlist does not exist')
       }
 
-      throw new Error('We cannot fetch the playlist. Please try again later.')
+      if (playlistResponse) throw await buildResponseError(playlistResponse, PLAYLIST_FETCH_ERROR)
+
+      throw new Error(PLAYLIST_FETCH_ERROR)
     }
 
     return { playlistResponse, videosResponse: await playlistElementsPromise }
@@ -43,7 +46,7 @@ export class PlaylistFetcher {
     while (total > elements.length && i < 10) {
       const result = await this.loadPlaylistElements(playlistId, elements.length)
 
-      const json = await result.json()
+      const json = await parseJSONResponse<ResultList<VideoPlaylistElement>>(result, PLAYLIST_FETCH_ERROR)
       total = json.total
 
       elements = elements.concat(json.data)

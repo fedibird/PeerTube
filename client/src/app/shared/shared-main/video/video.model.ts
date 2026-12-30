@@ -9,9 +9,15 @@ import {
   HTMLServerConfig,
   Thumbnail,
   UserRight,
+  VideoAIUsage,
+  VideoAIUsageType,
+  VideoCommercialContent,
+  VideoCommercialContentType,
   VideoFile,
   VideoPrivacy,
   VideoPrivacyType,
+  VideoRecommendationScope,
+  VideoRecommendationScopeType,
   VideoScheduleUpdate,
   Video as VideoServerModel,
   VideoSource,
@@ -80,6 +86,10 @@ export class Video implements VideoServerModel {
   nsfwFlags: number
   nsfwSummary: string
 
+  aiUsage: ConstantLabel<VideoAIUsageType>
+  commercialContent: ConstantLabel<VideoCommercialContentType>
+  recommendationScope: ConstantLabel<VideoRecommendationScopeType>
+
   originInstanceUrl: string
   originInstanceHost: string
 
@@ -116,6 +126,8 @@ export class Video implements VideoServerModel {
   userHistory?: {
     currentTime: number
   }
+
+  captionLanguages?: string[]
 
   pluginData?: any
 
@@ -186,6 +198,19 @@ export class Video implements VideoServerModel {
     this.nsfwFlags = hash.nsfwFlags
     this.nsfwSummary = hash.nsfwSummary
 
+    // Search indexes may not provide this attribute
+    this.aiUsage = hash.aiUsage
+      ? { ...hash.aiUsage, label: peertubeTranslate(hash.aiUsage.label, translations) }
+      : { id: VideoAIUsage.NOT_SPECIFIED, label: $localize`Not specified` }
+
+    this.commercialContent = hash.commercialContent
+      ? { ...hash.commercialContent, label: peertubeTranslate(hash.commercialContent.label, translations) }
+      : { id: VideoCommercialContent.NONE, label: $localize`None` }
+
+    this.recommendationScope = hash.recommendationScope
+      ? { ...hash.recommendationScope, label: peertubeTranslate(hash.recommendationScope.label, translations) }
+      : { id: VideoRecommendationScope.ALL, label: $localize`All videos` }
+
     this.account = hash.account
     this.channel = hash.channel
 
@@ -218,6 +243,8 @@ export class Video implements VideoServerModel {
 
     this.userHistory = hash.userHistory
 
+    this.captionLanguages = hash.captionLanguages
+
     this.originInstanceHost = this.account.host
     this.originInstanceUrl = 'https://' + this.originInstanceHost
 
@@ -249,15 +276,15 @@ export class Video implements VideoServerModel {
 
   // ---------------------------------------------------------------------------
 
-  isBlockableBy (user: AuthUser) {
+  canBeBlockedBy (user: AuthUser) {
     return this.blacklisted !== true && user?.hasRight(UserRight.MANAGE_VIDEO_BLACKLIST) === true
   }
 
-  isUnblockableBy (user: AuthUser) {
+  canBeUnblockedBy (user: AuthUser) {
     return this.blacklisted === true && user?.hasRight(UserRight.MANAGE_VIDEO_BLACKLIST) === true
   }
 
-  isUpdatableBy (user: AuthUser) {
+  canBeUpdatedBy (user: AuthUser) {
     return user && this.isLocal === true && (
       user.isOwnerOfChannel(this.channel) ||
       user.isEditorOfChannel(this.channel) ||
@@ -265,20 +292,37 @@ export class Video implements VideoServerModel {
     )
   }
 
-  isStudioEditableBy (options: {
+  canBeStudioEditedBy (options: {
     user: AuthUser
     studioEnabled: boolean
   }) {
     return options.studioEnabled &&
       this.state?.id === VideoState.PUBLISHED &&
-      this.isUpdatableBy(options.user)
+      this.canBeUpdatedBy(options.user)
   }
 
-  isRemovableBy (user: AuthUser) {
+  canBeRemovedBy (user: AuthUser) {
     return user && this.isLocal === true && (
       user.isOwnerOfChannel(this.channel) ||
       user.isEditorOfChannel(this.channel) ||
       user.hasRight(UserRight.REMOVE_ANY_VIDEO)
+    )
+  }
+
+  canBypassDisabledDownload (user: AuthUser) {
+    return user && this.isLocal === true && (
+      user.isOwnerOfChannel(this.channel) ||
+      user.isEditorOfChannel(this.channel) ||
+      user.hasRight(UserRight.SEE_ALL_VIDEOS)
+    )
+  }
+
+  // The source metadata endpoint requires UPDATE_ANY_VIDEO and the source file endpoint SEE_ALL_VIDEOS
+  canGetOriginalFile (user: AuthUser) {
+    return user && this.isLocal === true && (
+      user.isOwnerOfChannel(this.channel) ||
+      user.isEditorOfChannel(this.channel) ||
+      (user.hasRight(UserRight.UPDATE_ANY_VIDEO) && user.hasRight(UserRight.SEE_ALL_VIDEOS))
     )
   }
 
@@ -292,13 +336,20 @@ export class Video implements VideoServerModel {
       )
   }
 
-  isLiveInfoAvailableBy (user: AuthUser) {
+  canDisplayLiveInfoBy (user: AuthUser) {
     return this.isLive &&
       user && this.isLocal === true && (
         user.isOwnerOfChannel(this.channel) ||
         user.isEditorOfChannel(this.channel) ||
         user.hasRight(UserRight.GET_ANY_LIVE)
       )
+  }
+
+  canBeReportedBy (user: AuthUser) {
+    if (!user) return false
+
+    return user.isOwnerOfChannel(this.channel) === false &&
+      user.isEditorOfChannel(this.channel) === false
   }
 
   // ---------------------------------------------------------------------------
@@ -346,6 +397,9 @@ export class Video implements VideoServerModel {
       VideoState.TO_IMPORT,
       VideoState.TO_IMPORT_FAILED,
       VideoState.TO_EDIT,
+      VideoState.TO_EDIT_FAILED,
+      VideoState.TO_DUPLICATE,
+      VideoState.TO_DUPLICATE_FAILED,
       VideoState.TO_MOVE_TO_EXTERNAL_STORAGE,
       VideoState.TO_MOVE_TO_FILE_SYSTEM
     ])

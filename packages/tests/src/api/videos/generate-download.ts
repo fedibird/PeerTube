@@ -1,7 +1,7 @@
 /* oxlint-disable @typescript-eslint/no-unused-expressions,@typescript-eslint/require-await */
 
 import { getHLS } from '@peertube/peertube-core-utils'
-import { HttpStatusCode, VideoDetails, VideoFile, VideoResolution } from '@peertube/peertube-models'
+import { HttpStatusCode, PeerTubeProblemDocument, VideoDetails, VideoFile, VideoResolution } from '@peertube/peertube-models'
 import { buildSUUID } from '@peertube/peertube-node-utils'
 import {
   ObjectStorageCommand,
@@ -54,6 +54,7 @@ describe('Test generate download', function () {
       {
         await server.config.enableTranscoding({ hls: true, webVideo: true, splitAudioAndVideo: false, resolutions })
         await server.videos.quickUpload({ name: 'common-' + seed })
+        await server.videos.upload({ attributes: { name: 'webp-thumbnail-' + seed, thumbnailfile: 'avatar.webp' } })
         await waitJobs(servers)
       }
 
@@ -76,7 +77,7 @@ describe('Test generate download', function () {
       return files.find(f => f.hasAudio === true && f.hasVideo === false)
     }
 
-    async function getProbe (name: 'common' | 'splitted', filesGetter: (video: VideoDetails) => number[]) {
+    async function getProbe (name: 'common' | 'splitted' | 'webp-thumbnail', filesGetter: (video: VideoDetails) => number[]) {
       const video = await servers[0].videos.findFull({ name: name + '-' + seed })
 
       const body = await servers[0].videos.generateDownload({ videoId: video.id, videoFileIds: filesGetter(video) })
@@ -116,6 +117,12 @@ describe('Test generate download', function () {
 
     it('Should generate an audio only HLS file', async function () {
       const probe = await getProbe('common', video => [ getAudioOnlyFile(getHLS(video).files).id ])
+
+      checkProbe(probe, { hasAudio: true, hasVideo: false, hasImage: true, muxed: true })
+    })
+
+    it('Should generate an audio only file with a webp thumbnail', async function () {
+      const probe = await getProbe('webp-thumbnail', video => [ getAudioOnlyFile(video.files).id ])
 
       checkProbe(probe, { hasAudio: true, hasVideo: false, hasImage: true, muxed: true })
     })
@@ -160,6 +167,55 @@ describe('Test generate download', function () {
             ? HttpStatusCode.OK_200
             : HttpStatusCode.SERVICE_UNAVAILABLE_503
         })
+      }
+    })
+
+    it('Should return a 503 on non existing remote web video file', async function () {
+      this.timeout(120000)
+
+      await servers[0].config.enableTranscoding({ webVideo: true, hls: false, resolutions })
+      const { uuid } = await servers[0].videos.quickUpload({ name: 'crash web video' })
+      await waitJobs(servers)
+
+      const video = await servers[1].videos.get({ id: uuid })
+      const file = video.files[0]
+
+      await remove(servers[0].getDirectoryPath('web-videos/' + basename(file.fileUrl)))
+
+      const body = await servers[1].videos.generateDownload({
+        videoId: uuid,
+        videoFileIds: [ file.id ],
+        expectedStatus: HttpStatusCode.SERVICE_UNAVAILABLE_503
+      })
+
+      const error = JSON.parse(Buffer.from(body).toString()) as PeerTubeProblemDocument
+      expect(error.detail).to.contain('status code 404')
+    })
+
+    it('Should not request again a remote host that is down', async function () {
+      this.timeout(120000)
+
+      const { uuid } = await servers[0].videos.quickUpload({ name: 'host down' })
+      await waitJobs(servers)
+
+      const video = await servers[1].videos.get({ id: uuid })
+      const file = video.files[0]
+
+      await servers[0].kill()
+
+      try {
+        for (const expectedDetail of [ 'ECONNREFUSED', 'recently failed' ]) {
+          const body = await servers[1].videos.generateDownload({
+            videoId: uuid,
+            videoFileIds: [ file.id ],
+            expectedStatus: HttpStatusCode.SERVICE_UNAVAILABLE_503
+          })
+
+          const error = JSON.parse(Buffer.from(body).toString()) as PeerTubeProblemDocument
+          expect(error.detail).to.contain(expectedDetail)
+        }
+      } finally {
+        await servers[0].run()
       }
     })
   })

@@ -31,7 +31,7 @@ import {
   Table,
   UpdatedAt
 } from 'sequelize-typescript'
-import { logger } from '../../helpers/logger.js'
+import { createLogger } from '../../helpers/logger.js'
 import {
   ACTOR_FOLLOW_SCORE,
   CONSTRAINTS_FIELDS,
@@ -49,6 +49,8 @@ import { ActorModel, unusedActorAttributesForAPI } from './actor.js'
 import { InstanceListFollowersQueryBuilder, ListFollowersOptions } from './sql/instance-list-followers-query-builder.js'
 import { InstanceListFollowingQueryBuilder, ListFollowingOptions } from './sql/instance-list-following-query-builder.js'
 
+const logger = createLogger()
+
 @Table({
   tableName: 'actorFollow',
   indexes: [
@@ -61,6 +63,21 @@ import { InstanceListFollowingQueryBuilder, ListFollowingOptions } from './sql/i
     {
       fields: [ 'actorId', 'targetActorId' ],
       unique: true
+    },
+    // Used to count followers/following of local actors
+    {
+      name: 'actor_follow_actor_id_accepted',
+      fields: [ 'actorId' ],
+      where: {
+        state: 'accepted'
+      }
+    },
+    {
+      name: 'actor_follow_target_actor_id_accepted',
+      fields: [ 'targetActorId' ],
+      where: {
+        state: 'accepted'
+      }
     },
     {
       fields: [ 'score' ]
@@ -236,11 +253,54 @@ export class ActorFollowModel extends SequelizeModel<ActorFollowModel> {
     return doesExist({ sequelize: this.sequelize, query, bind: { actorId, followerActorId } })
   }
 
+  static isFollowedByLocalActor (actorId: number) {
+    const query = `SELECT 1 FROM "actorFollow" ` +
+      `INNER JOIN "actor" "follower" ON "follower"."id" = "actorFollow"."actorId" AND "follower"."serverId" IS NULL ` +
+      `WHERE "actorFollow"."targetActorId" = $actorId AND "actorFollow"."state" = 'accepted' ` +
+      `LIMIT 1`
+
+    return doesExist({ sequelize: this.sequelize, query, bind: { actorId } })
+  }
+
+  static isHostFollowedByLocalActor (host: string) {
+    const query = `SELECT 1 FROM "actorFollow" ` +
+      `INNER JOIN "actor" "follower" ON "follower"."id" = "actorFollow"."actorId" AND "follower"."serverId" IS NULL ` +
+      `INNER JOIN "actor" "following" ON "following"."id" = "actorFollow"."targetActorId" ` +
+      `INNER JOIN "server" ON "server"."id" = "following"."serverId" ` +
+      `WHERE "server"."host" = $host AND "actorFollow"."state" = 'accepted' ` +
+      `LIMIT 1`
+
+    return doesExist({ sequelize: this.sequelize, query, bind: { host } })
+  }
+
   static loadByActorAndTarget (actorId: number, targetActorId: number, t?: Transaction): Promise<MActorFollowActorsDefault> {
     const query = {
       where: {
         actorId,
         targetActorId
+      },
+      include: [
+        {
+          model: ActorModel,
+          required: true,
+          as: 'ActorFollower'
+        },
+        {
+          model: ActorModel,
+          required: true,
+          as: 'ActorFollowing'
+        }
+      ],
+      transaction: t
+    }
+
+    return ActorFollowModel.findOne(query)
+  }
+
+  static loadByUrl (url: string, t?: Transaction): Promise<MActorFollowActorsDefault> {
+    const query = {
+      where: {
+        url
       },
       include: [
         {
@@ -559,8 +619,9 @@ export class ActorFollowModel extends SequelizeModel<ActorFollowModel> {
       actorIds,
       t,
       columnUrl: 'sharedInboxUrl',
-      distinct: true
-    }).then(({ data, total }) => ({ total, data: data.map(d => d.selectionUrl) }))
+      distinct: true,
+      selectTotal: false
+    }).then(({ data }) => ({ data: data.map(d => d.selectionUrl) }))
   }
 
   static async listAcceptedFollowersForExport (targetActorId: number) {
@@ -731,12 +792,17 @@ export class ActorFollowModel extends SequelizeModel<ActorFollowModel> {
       secondJoin = 'targetActorId'
     }
 
+    // Some remote actors (e.g. GoToSocial) don't expose a shared inbox, so fall back to their individual inbox
+    const columnUrlExpr = columnUrl === 'sharedInboxUrl'
+      ? 'COALESCE("Follows"."sharedInboxUrl", "Follows"."inboxUrl")'
+      : `"Follows"."${columnUrl}"`
+
     const selections: string[] = []
 
     selections.push(
       distinct === true
-        ? `DISTINCT("Follows"."${columnUrl}") AS "selectionUrl"`
-        : `"Follows"."${columnUrl}" AS "selectionUrl"`
+        ? `DISTINCT(${columnUrlExpr}) AS "selectionUrl"`
+        : `${columnUrlExpr} AS "selectionUrl"`
     )
 
     if (selectTotal) selections.push('COUNT(*) AS "total"')
@@ -747,7 +813,7 @@ export class ActorFollowModel extends SequelizeModel<ActorFollowModel> {
       let query = 'SELECT ' + selection + ' FROM "actor" ' +
         'INNER JOIN "actorFollow" ON "actorFollow"."' + firstJoin + '" = "actor"."id" ' +
         'INNER JOIN "actor" AS "Follows" ON "actorFollow"."' + secondJoin + '" = "Follows"."id" ' +
-        `WHERE "actor"."id" = ANY ($actorIds) AND "actorFollow"."state" = 'accepted' AND "Follows"."${columnUrl}" IS NOT NULL `
+        `WHERE "actor"."id" = ANY ($actorIds) AND "actorFollow"."state" = 'accepted' AND ${columnUrlExpr} IS NOT NULL `
 
       if (count !== undefined) query += 'LIMIT ' + count
       if (start !== undefined) query += ' OFFSET ' + start

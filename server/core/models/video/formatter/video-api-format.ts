@@ -16,15 +16,25 @@ import { getLocalVideoFileMetadataUrl } from '@server/lib/video-urls.js'
 import { generateMagnetUri } from '@server/lib/webtorrent.js'
 import { isArray } from '../../../helpers/custom-validators/misc.js'
 import {
+  REDUNDANCY,
+  VIDEO_AI_USAGES,
   VIDEO_CATEGORIES,
   VIDEO_COMMENTS_POLICY,
+  VIDEO_COMMERCIAL_CONTENTS,
   VIDEO_EMBED_PRIVACY_POLICIES,
   VIDEO_LANGUAGES,
   VIDEO_LICENCES,
   VIDEO_PRIVACIES,
+  VIDEO_RECOMMENDATION_SCOPES,
   VIDEO_STATES
 } from '../../../initializers/constants.js'
-import { MServer, MStreamingPlaylistRedundanciesOpt, MVideoFormattable, MVideoFormattableDetails } from '../../../types/models/index.js'
+import {
+  MServer,
+  MStreamingPlaylistFormattable,
+  MVideoFormattable,
+  MVideoFormattableAdditionalAttributes,
+  MVideoFormattableDetails
+} from '../../../types/models/index.js'
 import { MVideoFile } from '../../../types/models/video/video-file.js'
 import { sortByResolutionDesc } from './shared/index.js'
 
@@ -102,6 +112,21 @@ export function videoModelToFormattedJSON (video: MVideoFormattable, options: Vi
     nsfwFlags: video.nsfwFlags,
     nsfwSummary: video.nsfwSummary,
 
+    aiUsage: {
+      id: video.aiUsage,
+      label: getAIUsageLabel(video.aiUsage)
+    },
+
+    commercialContent: {
+      id: video.commercialContent,
+      label: getCommercialContentLabel(video.commercialContent)
+    },
+
+    recommendationScope: {
+      id: video.recommendationScope,
+      label: VIDEO_RECOMMENDATION_SCOPES[video.recommendationScope]
+    },
+
     truncatedDescription: video.getTruncatedDescription(),
     description: options?.completeDescription === true
       ? video.description
@@ -141,6 +166,9 @@ export function videoModelToFormattedJSON (video: MVideoFormattable, options: Vi
       : undefined,
 
     comments: video.comments,
+
+    // Only set when listing videos
+    captionLanguages: video.captionLanguages,
 
     // Can be added by external plugins
     pluginData: (video as any).pluginData,
@@ -208,7 +236,7 @@ export function videoModelToFormattedDetailsJSON (video: MVideoFormattableDetail
 
 export function streamingPlaylistsModelToFormattedJSON (
   video: MVideoFormattable,
-  playlists: MStreamingPlaylistRedundanciesOpt[]
+  playlists: MStreamingPlaylistFormattable[]
 ): VideoStreamingPlaylist[] {
   if (isArray(playlists) === false) return []
 
@@ -221,7 +249,9 @@ export function streamingPlaylistsModelToFormattedJSON (
       segmentsSha256Url: playlist.getSha256SegmentsUrl(video),
 
       redundancies: isArray(playlist.RedundancyVideos)
-        ? playlist.RedundancyVideos.map(r => ({ baseUrl: r.fileUrl }))
+        ? playlist.RedundancyVideos
+          .slice(0, REDUNDANCY.VIDEOS.MAX_REMOTE_PER_STREAMING_PLAYLIST + 1)
+          .map(r => ({ baseUrl: r.fileUrl }))
         : [],
 
       files: videoFilesModelToFormattedJSON(video, playlist.VideoFiles, { includePlaylistUrl: true })
@@ -277,7 +307,7 @@ export function videoFilesModelToFormattedJSON (
         width: videoFile.width,
         height: videoFile.height,
 
-        magnetUri: includeMagnet && videoFile.hasTorrent()
+        magnetUri: includeMagnet && videoFile.canBuildMagnetUri()
           ? generateMagnetUri(video, videoFile, trackerUrls)
           : undefined,
 
@@ -324,6 +354,14 @@ export function getPrivacyLabel (id: number) {
   return VIDEO_PRIVACIES[id] || 'Unknown'
 }
 
+export function getAIUsageLabel (id: number) {
+  return VIDEO_AI_USAGES[id] || 'Unknown'
+}
+
+export function getCommercialContentLabel (id: number) {
+  return VIDEO_COMMERCIAL_CONTENTS[id] || 'Unknown'
+}
+
 export function getStateLabel (id: number) {
   return VIDEO_STATES[id] || 'Unknown'
 }
@@ -332,7 +370,7 @@ export function getStateLabel (id: number) {
 // Private
 // ---------------------------------------------------------------------------
 
-function buildAdditionalAttributes (video: MVideoFormattable, options: VideoFormattingJSONOptions) {
+function buildAdditionalAttributes (video: MVideoFormattable & MVideoFormattableAdditionalAttributes, options: VideoFormattingJSONOptions) {
   const add = options.additionalAttributes
 
   const result: Partial<VideoAdditionalAttributes> = {}

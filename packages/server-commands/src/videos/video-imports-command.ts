@@ -1,4 +1,11 @@
-import { HttpStatusCode, ResultList, VideoImport, VideoImportCreate, VideoImportState } from '@peertube/peertube-models'
+import {
+  HttpStatusCode,
+  ResultList,
+  VideoImport,
+  VideoImportCreate,
+  VideoImportState,
+  VideoImportStateType
+} from '@peertube/peertube-models'
 import { unwrapBody } from '../requests/index.js'
 import { AbstractCommand, OverrideCommandOptions } from '../shared/index.js'
 
@@ -109,6 +116,22 @@ export class VideoImportsCommand extends AbstractCommand {
     })
   }
 
+  retryByVideo (
+    options: OverrideCommandOptions & {
+      videoId: number | string
+    }
+  ) {
+    const path = '/api/v1/videos/' + options.videoId + '/import/retry'
+
+    return this.postBodyRequest({
+      ...options,
+
+      path,
+      implicitToken: true,
+      defaultExpectedStatus: HttpStatusCode.NO_CONTENT_204
+    })
+  }
+
   listMyVideoImports (options: OverrideCommandOptions & {
     id?: number
     videoId?: number
@@ -117,15 +140,16 @@ export class VideoImportsCommand extends AbstractCommand {
     videoChannelSyncId?: number
     search?: string
     includeCollaborations?: boolean
+    stateOneOf?: VideoImportStateType[]
   } = {}) {
-    const { id, videoId, sort, targetUrl, videoChannelSyncId, search, includeCollaborations } = options
+    const { id, videoId, sort, targetUrl, videoChannelSyncId, search, includeCollaborations, stateOneOf } = options
     const path = '/api/v1/users/me/videos/imports'
 
     return this.getRequestBody<ResultList<VideoImport>>({
       ...options,
 
       path,
-      query: { id, videoId, sort, targetUrl, videoChannelSyncId, search, includeCollaborations },
+      query: { id, videoId, sort, targetUrl, videoChannelSyncId, search, includeCollaborations, stateOneOf },
       implicitToken: true,
       defaultExpectedStatus: HttpStatusCode.OK_200
     })

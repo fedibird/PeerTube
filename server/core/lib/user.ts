@@ -8,25 +8,29 @@ import {
   UserRole,
   UserRoleType
 } from '@peertube/peertube-models'
-import { logger } from '@server/helpers/logger.js'
+import { runInReadCommittedTransaction } from '@server/helpers/database-utils.js'
+import { createLogger } from '@server/helpers/logger.js'
+import { createUserKeysAndPasswordHash } from '@server/helpers/peertube-crypto.js'
 import { CONFIG } from '@server/initializers/config.js'
 import { UserModel } from '@server/models/user/user.js'
 import { Transaction } from 'sequelize'
 import { SERVER_ACTOR_NAME, WEBSERVER } from '../initializers/constants.js'
-import { sequelizeTypescript } from '../initializers/database.js'
 import { AccountModel } from '../models/account/account.js'
 import { UserNotificationSettingModel } from '../models/user/user-notification-setting.js'
 import { MAccountDefault, MChannelActor } from '../types/models/index.js'
 import { MRegistration, MUser, MUserDefault, MUserId } from '../types/models/user/index.js'
 import { generateAndSaveActorKeys } from './activitypub/actors/index.js'
 import { getLocalAccountActivityPubUrl } from './activitypub/url.js'
+import { addSignupClientQuery } from './client-urls.js'
+import { recordUserDatabaseWrite } from './database-replicas/database-replicas.js'
 import { Emailer } from './emailer.js'
 import { LiveQuotaStore } from './live/live-quota-store.js'
 import { buildActorInstance, findAvailableLocalActorName } from './local-actor.js'
-import { Redis } from './redis.js'
+import { Redis } from './redis/index.js'
 import { createLocalVideoChannelWithoutKeys } from './video-channel.js'
 import { createWatchLaterPlaylist } from './video-playlist.js'
-import { createPrivateAndPublicKeys } from '@server/helpers/peertube-crypto.js'
+
+const logger = createLogger()
 
 type ChannelNames = { name: string, displayName: string }
 
@@ -43,7 +47,10 @@ export function buildUser (options: {
   videoQuota?: number // Default to CONFIG.USER.VIDEO_QUOTA
   videoQuotaDaily?: number // Default to CONFIG.USER.VIDEO_QUOTA_DAILY
 
+  language?: string // Default to null (instance default language is used)
+
   pluginAuth?: string
+  pluginAuthExternalId?: string
 }): MUser {
   const {
     username,
@@ -54,7 +61,9 @@ export function buildUser (options: {
     videoQuota = CONFIG.USER.VIDEO_QUOTA,
     videoQuotaDaily = CONFIG.USER.VIDEO_QUOTA_DAILY,
     adminFlags = UserAdminFlag.NONE,
-    pluginAuth
+    language = null,
+    pluginAuth,
+    pluginAuthExternalId
   } = options
 
   return new UserModel({
@@ -67,7 +76,7 @@ export function buildUser (options: {
     videosHistoryEnabled: CONFIG.USER.HISTORY.VIDEOS.ENABLED,
 
     autoPlayVideo: CONFIG.DEFAULTS.PLAYER.AUTO_PLAY,
-    language: null,
+    language,
 
     role,
     emailVerified,
@@ -77,6 +86,7 @@ export function buildUser (options: {
     videoQuotaDaily,
 
     pluginAuth,
+    pluginAuthExternalId,
 
     newFeaturesInfoRead: Object.values(UserNewFeatureInfo).reduce((all, curr) => all | curr, 0)
   })
@@ -92,10 +102,19 @@ export async function createUserAccountAndChannelAndPlaylist (parameters: {
 }): Promise<{ user: MUserDefault, account: MAccountDefault, videoChannel: MChannelActor }> {
   const { userToCreate, userDisplayName, channelNames, validateUser = true } = parameters
 
-  const accountKeys = await createPrivateAndPublicKeys()
-  const channelKeys = await createPrivateAndPublicKeys()
+  // Hash the password here to not block the transaction
+  const passwordToHash = userToCreate.skipPasswordEncryption
+    ? undefined
+    : userToCreate.password
 
-  return sequelizeTypescript.transaction(async t => {
+  const { accountKeys, channelKeys, passwordHash } = await createUserKeysAndPasswordHash(passwordToHash)
+
+  if (passwordHash) {
+    userToCreate.password = passwordHash
+    userToCreate.skipPasswordEncryption = true
+  }
+
+  const result = await runInReadCommittedTransaction(async t => {
     const userOptions = {
       transaction: t,
       validate: validateUser
@@ -128,6 +147,11 @@ export async function createUserAccountAndChannelAndPlaylist (parameters: {
 
     return { user: userCreated, account: accountCreated, videoChannel, videoPlaylist }
   })
+
+  // The new user may use the API right away
+  await recordUserDatabaseWrite(result.user.id)
+
+  return result
 }
 
 export async function createLocalAccountWithoutKeys (parameters: {
@@ -172,19 +196,32 @@ export async function createApplicationActor (applicationId: number) {
 // ---------------------------------------------------------------------------
 
 export async function buildUserVerifyEmail (user: MUser, isPendingEmail: boolean) {
-  const verificationString = await Redis.Instance.setUserVerifyEmailVerificationString(user.id, isPendingEmail)
+  const verificationString = await Redis.Instance.setUserVerifyEmailVerificationString(
+    user.id,
+    isPendingEmail,
+    isPendingEmail ? user.pendingEmail : user.email
+  )
 
   const verifyEmailUrl = `${WEBSERVER.URL}/verify-account/email?userId=${user.id}&verificationString=${verificationString}`
 
   if (isPendingEmail) return verifyEmailUrl + '&isPendingEmail=true'
 
-  return verifyEmailUrl
+  return addSignupClientQuery(verifyEmailUrl, {
+    signupClient: await Redis.Instance.getUserSignupClient(user.id),
+    username: user.username
+  })
 }
 
 export async function buildRegistrationRequestVerifyEmail (registration: MRegistration) {
   const verificationString = await Redis.Instance.setRegistrationVerifyEmailVerificationString(registration.id)
 
-  return `${WEBSERVER.URL}/verify-account/email?registrationId=${registration.id}&verificationString=${verificationString}`
+  return addSignupClientQuery(
+    `${WEBSERVER.URL}/verify-account/email?registrationId=${registration.id}&verificationString=${verificationString}`,
+    {
+      signupClient: await Redis.Instance.getRegistrationSignupClient(registration.id),
+      username: registration.username
+    }
+  )
 }
 
 export async function sendVerifyUserChangeEmail (user: MUser) {
@@ -231,12 +268,36 @@ export async function getOriginalVideoFileTotalDailyFromUser (user: MUserId) {
   return base + LiveQuotaStore.Instance.getLiveQuotaOfUser(user.id)
 }
 
+// Remaining bytes the user can upload, Infinity if the user has no quota
+export async function getUserRemainingQuota (options: {
+  userId: number
+  checkDaily?: boolean // default true
+}) {
+  const { userId, checkDaily = true } = options
+  const user = await UserModel.loadById(userId)
+
+  let remaining = Infinity
+
+  if (user.videoQuota !== -1) {
+    remaining = Math.min(remaining, user.videoQuota - await getOriginalVideoFileTotalFromUser(user))
+  }
+
+  if (checkDaily && user.videoQuotaDaily !== -1) {
+    remaining = Math.min(remaining, user.videoQuotaDaily - await getOriginalVideoFileTotalDailyFromUser(user))
+  }
+
+  return Math.max(0, remaining)
+}
+
 export async function isUserQuotaValid (options: {
   channelUserId: number
   uploadSize: number // In bytes
   checkDaily?: boolean // default true
 }) {
   const { channelUserId, uploadSize, checkDaily = true } = options
+
+  if (typeof uploadSize !== 'number' || !Number.isFinite(uploadSize) || uploadSize < 0) return false
+
   const user = await UserModel.loadById(channelUserId)
 
   if (user.videoQuota === -1 && user.videoQuotaDaily === -1) return Promise.resolve(true)
@@ -291,7 +352,8 @@ function createDefaultUserNotificationSettings (user: MUserId, t: Transaction | 
     newPeerTubeVersion: UserNotificationSettingValue.WEB | UserNotificationSettingValue.EMAIL,
     newPluginVersion: UserNotificationSettingValue.WEB,
     myVideoStudioEditionFinished: UserNotificationSettingValue.WEB,
-    myVideoTranscriptionGenerated: UserNotificationSettingValue.WEB
+    myVideoTranscriptionGenerated: UserNotificationSettingValue.WEB,
+    automaticBlocklist: UserNotificationSettingValue.WEB
   }
 
   return UserNotificationSettingModel.create(values, { transaction: t })

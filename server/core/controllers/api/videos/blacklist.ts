@@ -1,9 +1,10 @@
-import express from 'express'
+import { HttpStatusCode, UserRight, VideoBlacklistCreate, VideoBlacklistUpdate } from '@peertube/peertube-models'
 import { blacklistVideo, unblacklistVideo } from '@server/lib/video-blacklist.js'
-import { HttpStatusCode, UserRight, VideoBlacklistCreate } from '@peertube/peertube-models'
-import { logger } from '../../../helpers/logger.js'
+import { auditLog, buildVideoBlockAuditEntity, getAuditActorFromRes } from '@server/lib/audit-log/index.js'
+import express from 'express'
+import { createLogger } from '../../../helpers/logger.js'
 import { getFormattedObjects } from '../../../helpers/utils.js'
-import { sequelizeTypescript } from '../../../initializers/database.js'
+import { runTransaction } from '../../../helpers/database-utils.js'
 import {
   asyncMiddleware,
   authenticate,
@@ -19,6 +20,8 @@ import {
   videosBlacklistUpdateValidator
 } from '../../../middlewares/index.js'
 import { VideoBlacklistModel } from '../../../models/video/video-blacklist.js'
+
+const logger = createLogger()
 
 const blacklistRouter = express.Router()
 
@@ -73,21 +76,36 @@ async function addVideoToBlacklistController (req: express.Request, res: express
   const videoInstance = res.locals.videoWithRights
   const body: VideoBlacklistCreate = req.body
 
-  await blacklistVideo(videoInstance, body)
+  await logger.withContext([ videoInstance.uuid ], async () => {
+    const videoBlock = await blacklistVideo(videoInstance, body)
 
-  logger.info('Video %s blacklisted.', videoInstance.uuid)
+    auditLog.create(getAuditActorFromRes(res), () => buildVideoBlockAuditEntity({ video: videoInstance, videoBlock }))
 
-  return res.type('json').status(HttpStatusCode.NO_CONTENT_204).end()
+    logger.info('Video %s blacklisted.', videoInstance.uuid)
+
+    return res.type('json').status(HttpStatusCode.NO_CONTENT_204).end()
+  })
 }
 
 async function updateVideoBlacklistController (req: express.Request, res: express.Response) {
   const videoBlacklist = res.locals.videoBlacklist
+  const video = res.locals.videoWithRights
+  const body: VideoBlacklistUpdate = req.body
 
-  if (req.body.reason !== undefined) videoBlacklist.reason = req.body.reason
+  const oldVideoBlockAuditEntity = auditLog.snapshot(() => buildVideoBlockAuditEntity({ video, videoBlock: videoBlacklist }))
 
-  await sequelizeTypescript.transaction(t => {
+  if (body.reason !== undefined) videoBlacklist.reason = body.reason
+  if (body.internalNote !== undefined) videoBlacklist.internalNote = body.internalNote
+
+  await runTransaction(t => {
     return videoBlacklist.save({ transaction: t })
   })
+
+  auditLog.update(
+    getAuditActorFromRes(res),
+    () => buildVideoBlockAuditEntity({ video, videoBlock: videoBlacklist }),
+    oldVideoBlockAuditEntity
+  )
 
   return res.type('json').status(HttpStatusCode.NO_CONTENT_204).end()
 }
@@ -109,6 +127,8 @@ async function removeVideoFromBlacklistController (req: express.Request, res: ex
   const video = res.locals.videoWithRights
 
   await unblacklistVideo(videoBlacklist, video)
+
+  auditLog.delete(getAuditActorFromRes(res), () => buildVideoBlockAuditEntity({ video, videoBlock: videoBlacklist }))
 
   logger.info('Video %s removed from blacklist.', video.uuid)
 

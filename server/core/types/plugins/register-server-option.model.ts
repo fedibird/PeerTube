@@ -1,6 +1,3 @@
-import { Response, Router } from 'express'
-import { Server } from 'http'
-import { Logger } from 'winston'
 import {
   PluginPlaylistPrivacyManager,
   PluginSettingsManager,
@@ -10,13 +7,20 @@ import {
   PluginVideoLanguageManager,
   PluginVideoLicenceManager,
   PluginVideoPrivacyManager,
+  ProcessRole,
   RegisterServerHookOptions,
   RegisterServerSettingOptions,
   ServerConfig,
-  VideoBlacklistCreate
+  VideoBlacklistCreate,
+  VideoCommentPolicyType,
+  VideoPrivacyType
 } from '@peertube/peertube-models'
 import { ActorModel } from '@server/models/actor/actor.js'
-import { MUserDefault, MVideo, MVideoThumbnails, MVideoWithAllFiles, UserNotificationModelForApi } from '../models/index.js'
+import { Response, Router } from 'express'
+import { Server } from 'http'
+import { Logger } from 'winston'
+import { MAutomaticTag, MUserDefault, MVideo, MVideoThumbnails, MVideoWithAllFiles, UserNotificationModelForApi } from '../models/index.js'
+import { RegisterCommentAutoTaggerOptions, RegisterVideoAutoTaggerOptions } from './register-auto-tagger.model.js'
 import {
   RegisterServerAuthExternalOptions,
   RegisterServerAuthExternalResult,
@@ -38,11 +42,52 @@ export type PeerTubeHelpers = {
 
     removeVideo: (videoId: number) => Promise<void>
 
+    // PeerTube >= 8.3
+    // Update video metadata (does not handle thumbnail/preview files or the video channel)
+    updateVideo: (options: {
+      videoId: number | string
+      attributes: {
+        name?: string
+        category?: number
+        licence?: number
+        language?: string
+        description?: string
+        support?: string
+        privacy?: VideoPrivacyType
+        tags?: string[]
+
+        commentsPolicy?: VideoCommentPolicyType
+
+        downloadEnabled?: boolean
+
+        nsfw?: boolean
+        nsfwSummary?: string
+        nsfwFlags?: number
+
+        waitTranscoding?: boolean
+
+        originallyPublishedAt?: Date | string
+        videoPasswords?: string[]
+      }
+    }) => Promise<void>
+
     ffprobe: (path: string) => Promise<any>
+
+    // PeerTube >= 8.3
+    // Make a video file available on disk (downloading it from remote storage if needed) so it can be analyzed
+    // The video files of the video are locked until the promise returned by `cb` is resolved/rejected
+    withFile: <T>(
+      options: {
+        videoId: number | string
+        videoFileId: number
+      },
+      cb: (path: string) => Promise<T> | T
+    ) => Promise<T>
 
     getFiles: (id: number | string) => Promise<{
       webVideo: {
         videoFiles: {
+          id: number
           path: string // Could be null if using remote storage
           url: string
           resolution: number
@@ -53,6 +98,7 @@ export type PeerTubeHelpers = {
 
       hls: {
         videoFiles: {
+          id: number
           path: string // Could be null if using remote storage
           url: string
           resolution: number
@@ -96,6 +142,16 @@ export type PeerTubeHelpers = {
     getHTTPServer: () => Server
 
     getServerActor: () => Promise<ActorModel>
+
+    // PeerTube >= 9.0
+    getProcessRole: () => ProcessRole
+
+    // PeerTube >= 9.0
+    // Run on the primary process a handler this plugin registered with `registerPrimaryHandler`
+    // If called on the primary process, it runs the handler directly
+    // The payload and the result must be serializable in JSON. Rejects if the handler throws or does not answer in time
+    // Main goal of this function is to help plugins to support PeerTube horizontal scalability
+    callPrimary: <T = any>(options: { name: string, payload?: any, timeout?: number }) => Promise<T>
   }
 
   socket: {
@@ -122,6 +178,42 @@ export type PeerTubeHelpers = {
 
     // PeerTube >= 4.3
     loadById: (id: number) => Promise<MUserDefault>
+
+    // PeerTube >= 9.0
+    removeUser: (id: number) => Promise<void>
+  }
+
+  automaticTags: {
+    // PeerTube >= 8.3
+    getServerCommentAutomaticTags: (options: { commentId: number }) => Promise<MAutomaticTag[]>
+    // PeerTube >= 8.3
+    getAccountCommentAutomaticTags: (options: { accountId: number, commentId: number }) => Promise<MAutomaticTag[]>
+
+    // PeerTube >= 8.3
+    getServerVideoAutomaticTags: (options: { videoId: number }) => Promise<MAutomaticTag[]>
+  }
+
+  email: {
+    // PeerTube >= 8.3
+    createJob: (payload: {
+      // Language of the email to send. If not provided, the default language of the instance will be used
+      to: { email: string, language?: string }
+
+      // Email subject
+      subject: string
+
+      // Optional title, injected in HTML email
+      title?: string
+
+      // Text inside the HTML email
+      text: string
+
+      // Button that can be added at the end of the email
+      action?: {
+        url: string
+        text: string
+      }
+    }) => Promise<void>
   }
 }
 
@@ -148,6 +240,11 @@ export type RegisterServerOptions = {
   unregisterIdAndPassAuth: (authName: string) => void
   unregisterExternalAuth: (authName: string) => void
 
+  registerCommentAutoTagger: (options: RegisterCommentAutoTaggerOptions) => void
+  registerVideoAutoTagger: (options: RegisterVideoAutoTaggerOptions) => void
+  unregisterCommentAutoTagger: (options: RegisterCommentAutoTaggerOptions) => void
+  unregisterVideoAutoTagger: (options: RegisterVideoAutoTaggerOptions) => void
+
   // Get plugin router to create custom routes
   // Base routes of this router are
   //  * /plugins/:pluginName/:pluginVersion/router/...
@@ -160,6 +257,10 @@ export type RegisterServerOptions = {
   //  * /plugins/:pluginName/:pluginVersion/ws/...
   //  * /plugins/:pluginName/ws/...
   registerWebSocketRoute: (options: RegisterServerWebSocketRouteOptions) => void
+
+  // PeerTube >= 9.0
+  // See `peertubeHelpers.server.callPrimary`
+  registerPrimaryHandler: (options: { name: string, handler: (payload: any) => any }) => void
 
   peertubeHelpers: PeerTubeHelpers
 }
